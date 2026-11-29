@@ -6,6 +6,7 @@ from src.interpreter.functions.spec import (
 from src.interpreter.functions.subr import register_subrs
 from src.interpreter.functions import matching
 from src.interpreter.functions import database
+from src.interpreter.functions import theorems
 
 
 __all__ = [
@@ -18,3 +19,4 @@ def register_all(interp) -> None:
     register_bt(interp)
     matching.register_all(interp)
     database.register(interp)
+    theorems.register(interp)

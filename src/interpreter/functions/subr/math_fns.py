@@ -1,26 +1,27 @@
 import math
 
-from src.interpreter.values import Value
-from src.interpreter.errors import PlannerRuntimeError
-from src.interpreter.functions.utils import as_number, check_arity
+from src.interpreter.control_flow import EvalStream
+from src.interpreter.functions.arguments import ArgumentSchema, number
+from src.interpreter.functions.base import InterpreterFunction
+
+
+class MathFunction(InterpreterFunction):
+    signature = ArgumentSchema.subr("number", validator=number)
+
+    def __init__(self, interpreter, name, operation):
+        super().__init__(interpreter)
+        self.name = name
+        self.operation = operation
+
+    def execute(self, args: tuple) -> EvalStream:
+        yield self.operation(float(args[0]))
 
 
 def register(interp) -> None:
-    _math = [
-        ("SIN",    math.sin),
-        ("COS",    math.cos),
-        ("TG",     math.tan),
-        ("CTG",    lambda x: 1.0 / math.tan(x)),
-        ("ARCSIN", math.asin),
-        ("ARCCOS", math.acos),
-        ("ARCTG",  math.atan),
-        ("EXP",    math.exp),
-        ("LN",     math.log),
-    ]
-    for name, impl in _math:
-        def _make(n, fn):
-            def _f(args: list) -> Value:
-                check_arity(n, args, 1)
-                return fn(float(as_number(n, args[0], float_digits=interp._float_digits)))
-            return _f
-        interp._subrs[name] = _make(name, impl)
+    operations = {
+        "SIN": math.sin, "COS": math.cos, "TG": math.tan, "CTG": lambda x: 1.0 / math.tan(x),
+        "ARCSIN": math.asin, "ARCCOS": math.acos, "ARCTG": math.atan,
+        "EXP": math.exp, "LN": math.log,
+    }
+    for name, operation in operations.items():
+        interp.register(MathFunction(interp, name, operation))

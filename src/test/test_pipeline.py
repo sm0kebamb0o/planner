@@ -2,6 +2,7 @@ import io
 import os
 import sys
 import unittest
+from pathlib import Path
 
 from src.interpreter import PlannerInterpreter
 from src.lexer import Lexer
@@ -93,6 +94,16 @@ class TestPipelineComments(unittest.TestCase):
 
 
 class TestPipelineDatabase(unittest.TestCase):
+
+    def test_goal_collects_fact_then_proof_using_distinct_property_patterns(self):
+        source = """
+        [DB (P 1) (CLASS FACT) (P 99) (CLASS OTHER)]
+        [DEFINE SKIP (CONSEQ () (P 88) [RETURN 88]) (CLASS OTHER)]
+        [DEFINE RULE (CONSEQ (Y) (P *Y) [IS .Y 2] [RETURN .Y]) (CLASS RULE)]
+        [FIND ALL (X) .X
+            [GOAL (P *X) (TEST CLASS FACT) (USE [TEST CLASS RULE])]]
+        """
+        self.assertEqual(_eval(source), "(2 1)")
 
     def test_assert_then_search(self):
         src = "[ASSERT (AT BOX R1)]\n[SEARCH (AT BOX R1)]"
@@ -367,6 +378,80 @@ _QUEENS_DEF = """\
 """
 
 
+class TestPipelineDepthFirstSearch(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        example = Path(__file__).resolve().parents[2] / "examples" / "bt" / "depth_first_search.plan"
+        cls.source = example.read_text(encoding="utf-8")
+
+    def test_example_finds_paths_after_dead_ends_and_cycles(self):
+        output = _run(self.source)
+        self.assertEqual(output.splitlines()[-6:][1::2], [
+            "(A C E G)",
+            "((A C G) (A C E G))",
+            "()",
+        ])
+        self.assertNotIn("НЕУСПЕХ", output)
+
+    def test_caller_can_reject_first_path_and_resume_search(self):
+        source = self.source + """
+        [PROG (PATH)
+            [SET PATH [DEPTH_FIRST_SEARCH A]]
+            [UNFALSE [EQ [LENGTH .PATH] 3]]
+            .PATH]
+        """
+        self.assertEqual(_eval(source), "(A C G)")
+
+    def test_unreachable_goal_exhausts_cyclic_graph(self):
+        source = self.source + """
+        [CSET GOAL Z]
+        [DEPTH_FIRST_SEARCH A]
+        """
+        self.assertIn("НЕУСПЕХ", _eval(source))
+
+    def test_failure_resumes_choice_in_caller(self):
+        source = self.source + "[ALT [DEPTH_FIRST_SEARCH Z] NO_PATH]"
+        self.assertEqual(_eval(source), "NO_PATH")
+
+
+class TestChapterTwoExamples(unittest.TestCase):
+    examples = Path(__file__).resolve().parents[2] / "examples" / "canon"
+
+    def test_climb_on_hill_resumes_after_a_cycle(self):
+        source = (self.examples / "climb_on_hill.plan").read_text(encoding="utf-8")
+        lines = _run(source).splitlines()
+        start = lines.index("[Q_SORT [OPENING A]]")
+        self.assertEqual(lines[start + 1:start + 6:2], [
+            "(D C B)",
+            "(A C G)",
+            "((A B G) (A C G))",
+        ])
+
+    def test_climb_on_hill_finds_both_mountain_routes(self):
+        source = (self.examples / "climb_on_hill.plan").read_text(encoding="utf-8")
+        first = "(ЛАГЕРЬ БРОД ЛУГ СЕДЛО ХРЕБЕТ ПЕРЕВАЛ МАЯК)"
+        second = "(ЛАГЕРЬ ЛЕС ПРОСЕКА МАЯК)"
+        self.assertEqual(_run(source).splitlines()[-6:][1::2], [
+            "(ОСЫПЬ БРОД ЛЕС)",
+            first,
+            f"({second} {first})",
+        ])
+
+    def test_salesman_closes_tours_after_visiting_all_seven_towns(self):
+        source = (self.examples / "traveling_salesman.plan").read_text(encoding="utf-8")
+        output = _run(source + "[LENGTH [FIND ALL (P) .P [SET P [FIND_TOUR (A)]]]]")
+        self.assertEqual(output.splitlines()[-4:][1::2], ["(A G H E D C B A)", "20"])
+
+    def test_monkey_plan_reaches_banana_and_records_actions(self):
+        source = (self.examples / "monkey_and_banana.plan").read_text(encoding="utf-8")
+        self.assertEqual(_eval(source),
+                         "(((ТО П ТЯ 0) СТАРТ) ((ТБ П ТЯ 0) (ПЕРЕЙТИ ТБ)) "
+                         "((ТЯ П ТЯ 0) (ПЕРЕЙТИ ТЯ)) ((ТО П ТО 0) (ПЕРЕДВИНУТЬ ТО)) "
+                         "((ТБ П ТБ 0) (ПЕРЕДВИНУТЬ ТБ)) ((ТБ Я ТБ 0) ВЗОБРАТЬСЯ) "
+                         "((ТБ Я ТБ 1) СХВАТИТЬ))")
+
+
 class TestPipelineBacktrackingQueens(unittest.TestCase):
 
     def test_first_solution_value(self):
@@ -389,6 +474,73 @@ class TestPipelineBacktrackingQueens(unittest.TestCase):
         for i in range(8):
             for j in range(i + 1, 8):
                 self.assertNotEqual(abs(cols[i] - cols[j]), j - i)
+
+
+class TestPipelineTheorems(unittest.TestCase):
+
+    def test_database_theorem_example(self):
+        path = Path(__file__).resolve().parents[2] / "examples" / "database_theorems.plan"
+        output = _run(path.read_text())
+        self.assertNotIn("=НЕУСПЕХ=", output)
+        self.assertEqual(output.strip().splitlines()[1::2], [
+            "ADD-HUMANS", "T", "(HUMAN ALICE)", "REMOVE-HUMANS", "REMOVED", "()",
+            "BLOCK", "()", "()", "()", "(FORBIDDEN)", "SHOW-DATA", "[NOT-A-FUNCTION]",
+        ])
+
+    def test_assert_handler_results_are_collected_and_original_insert_is_undone(self):
+        source = """
+        [DEFINE FIRST (ANTEC () (P) [AMONG (A B)])]
+        [DEFINE SECOND (ANTEC () (P) [RETURN C])]
+        ([FIND ALL (X) .X [SET X [ASSERT (P) (USE)]]]
+         [GATE [SEARCH (P)]])
+        """
+        self.assertEqual(_eval(source), "((C B A) ())")
+
+    def test_erase_handler_failure_restores_fact_and_properties(self):
+        source = """
+        [ASSERT (P A) (WITH CLASS 7)]
+        [DEFINE BLOCK (ERASING () (P A) [FAIL STOP])]
+        [GATE [ERASE (P A) (TRY)]]
+        ([SEARCH (P A)] [GETA (P A) CLASS])
+        """
+        self.assertEqual(_eval(source), "((P A) 7)")
+
+    def test_theorem_example(self):
+        path = Path(__file__).resolve().parents[2] / "examples" / "theorems.plan"
+        output = _run(path.read_text())
+        self.assertNotIn("=НЕУСПЕХ=", output)
+        self.assertEqual(output.strip().splitlines()[1::2], [
+            "(LESS C D)", "BIRD-RULE", "KESHA", "(ZHEKA KESHA)", "KESHA",
+            "TRANS", "(LESS C D)", "(D C B)", "KESHA", "KESHA",
+        ])
+
+    def test_failed_proof_restores_database_before_next_rule(self):
+        source = """
+        [DATA (SOURCE)]
+        [DEFINE BAD (CONSEQ () (P)
+            [ERASE (SOURCE)] [ASSERT (TEMP)] [FAIL])]
+        [DEFINE GOOD (CONSEQ () (P) [SEARCH (SOURCE)] [RETURN OK])]
+        ([ACHIEVE (P)] [SEARCH (SOURCE)] [GATE [SEARCH (TEMP)]])
+        """
+        self.assertEqual(_eval(source), "(OK (SOURCE) ())")
+
+    def test_permanent_effect_of_failed_proof_survives(self):
+        source = """
+        [DEFINE BAD (CONSEQ () (P) [PASSERT (KEPT)] [FAIL])]
+        [DEFINE GOOD (CONSEQ () (P) [RETURN OK])]
+        [ACHIEVE (P)]
+        [SEARCH (KEPT)]
+        """
+        self.assertEqual(_eval(source), "(KEPT)")
+
+    def test_achieve_does_not_automatically_assert_proven_goal(self):
+        source = """
+        [DATA (PARROT KESHA)]
+        [DEFINE RULE (CONSEQ (X) (BIRD *X) [SEARCH (PARROT .X)])]
+        [ACHIEVE (BIRD KESHA)]
+        [GATE [SEARCH (BIRD KESHA)]]
+        """
+        self.assertEqual(_eval(source), "()")
 
 
 if __name__ == "__main__":

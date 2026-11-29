@@ -1,51 +1,306 @@
 from __future__ import annotations
 
-from typing import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
+from contextlib import closing
+from copy import deepcopy
+from typing import Never
 
-from src.parser.ast.nodes import (
-    FormNode, ProgramNode, IdentNode, IntNode, FloatNode, ScaleNode,
-    VarRefNode, VarMode, LListNode, CallNode,
-)
 from src.interpreter import functions
-from src.interpreter.functions import codec
-from src.interpreter.trail import Trail
+from src.interpreter.control_flow import (
+    ControlExhausted, ControlRequest, EvalStream, GoRequest, ReturnRequest, eval_in_frame, guard_effects,
+)
 from src.interpreter.database import Database
 from src.interpreter.env import Environment, Frame
-from src.interpreter.functions import PlannerFunction, SimpleParam, ListParams
 from src.interpreter.errors import PlannerRuntimeError
-from src.interpreter.signals import PlannerFailure
-from src.interpreter.control_flow import (
-    ControlRequest, ControlExhausted, GoRequest, ReturnRequest, EvalStream,
+from src.interpreter.functions import codec
+from src.interpreter.functions.arguments import LIST_ELEMENTS, ArgumentContext, ArgumentMode, ArgumentSchema
+from src.interpreter.functions.base import (
+    ArgumentStream, EffectPolicy, InterpreterFunction, InterpreterMatcher, MatchStream, MatchTask,
 )
-from src.interpreter.values import Value, PlannerList, ScaleValue, BracketKind, NIL, segment_value
+from src.interpreter.functions.database.search import search_records
+from src.interpreter.functions.matching.core import (
+    _is_segmented, match_bt, match_list_patterns, pattern_results, successful_matches,
+)
+from src.interpreter.functions.matching.t_patterns import ScopedTPattern, match_t
+from src.interpreter.functions.theorems.selection import call_fact_theorems
+from src.interpreter.functions.utils import as_ident
+from src.interpreter.signals import PlannerFailure
+from src.interpreter.theorems import Theorem, TheoremType
+from src.interpreter.trail import Trail
+from src.interpreter.values import BracketKind, NIL, PlannerList, ScaleValue, Value, segment_value
+from src.parser.ast.nodes import (
+    CallNode, FloatNode, FormNode, IdentNode, IntNode, LListNode, ProgramNode, ScaleNode, VarMode, VarRefNode,
+)
+
+
+type InitialBindingsStream = Generator[tuple[tuple[str, ...], dict[str, Value]] | ControlRequest]
+
+
+def _forward_call_results(gen: EvalStream, segmented: bool) -> EvalStream:
+    try:
+        for item in gen:
+            if isinstance(item, ControlRequest):
+                yield item
+            elif segmented:
+                yield PlannerList(elements=segment_value(item), kind=BracketKind.ROUND)
+            else:
+                yield item
+    finally:
+        gen.close()
 
 
 class PlannerInterpreter:
     def __init__(self) -> None:
-        self.env:            Environment                           = Environment()
-        self._functions:     dict[str, PlannerFunction]            = {}
-        self._float_digits:  int                                   = 6
-        self._subrs:  dict[str, Callable[[list[Value]], Value]]    = {}
-        self._trail: Trail = Trail()
-        self.database: Database = Database()
-
+        self.env = Environment()
+        self._functions: dict[str, InterpreterFunction] = {}
+        self._theorems: dict[str, Theorem] = {}
+        self._float_digits = 6
+        self._trail = Trail()
+        self.database = Database()
         self._last_failure: Value = NIL
-
-        self._bt_fsubrs: dict[str, Callable[[list[FormNode]], EvalStream]] = {}
-
-        self._bt_subrs: dict[str, Callable[[list[Value]], EvalStream]] = {}
-
-        self._matchers: dict[str, Callable[
-            [list[FormNode], Value], Generator[ControlRequest, None, bool]
-        ]] = {}
-
+        self._builtins: dict[str, InterpreterFunction] = {}
+        self._matchers: dict[str, InterpreterMatcher] = {}
         functions.register_all(self)
 
     # ------------------------------------------------------------------
-    # Публичные методы
+    # Регистрация и определение обработчиков
+    # ------------------------------------------------------------------
+
+    def register(self, handler: InterpreterFunction | InterpreterMatcher) -> None:
+        """Регистрирует встроенный обработчик под его именем и псевдонимами."""
+        if handler.interpreter is not self:
+            raise ValueError("Обработчик принадлежит другому интерпретатору")
+        registry = self._matchers if isinstance(handler, InterpreterMatcher) else self._builtins
+        names = (handler.name, *handler.aliases)
+        if len(set(names)) != len(names) or any(name in registry for name in names):
+            raise ValueError(f"Обработчик '{handler.name}' уже зарегистрирован")
+        for name in names:
+            registry[name] = handler
+
+    def define(self, handler: InterpreterFunction | InterpreterMatcher) -> None:
+        """Добавляет или переопределяет пользовательскую функцию или сопоставитель.
+
+        DEFINE допускает переопределение. Вызов встроенной функции имеет приоритет.
+        """
+        if handler.interpreter is not self:
+            raise ValueError("Обработчик принадлежит другому интерпретатору")
+        registry = self._matchers if isinstance(handler, InterpreterMatcher) else self._functions
+        registry[handler.name] = handler
+
+    # ------------------------------------------------------------------
+    # Вызов функций
+    # ------------------------------------------------------------------
+
+    def call(self, name: str, raw_args: list[FormNode], *, segmented: bool = False) -> EvalStream:
+        """Разрешает имя функции и выдаёт результаты языкового вызова.
+
+        Вызов по языковому имени в том же контексте, что и вызов из AST.
+        """
+        function = self._builtins.get(name) or self._functions.get(name)
+        if function is None:
+            raise PlannerRuntimeError(f"Неизвестная функция: '{name}'")
+        try:
+            yield from _forward_call_results(self.invoke(function, raw_args), segmented)
+        except ControlExhausted:
+            return
+
+    def invoke(self, function: InterpreterFunction, raw_args: list[FormNode]) -> EvalStream:
+        """Выполняет обработчик для каждого подготовленного набора аргументов."""
+        arguments = function.get_arguments(raw_args)
+        if function.effects == EffectPolicy.CALL:
+            arguments = guard_effects(arguments, self._trail)
+        try:
+            for args in arguments:
+                if isinstance(args, ControlRequest):
+                    yield args
+                    continue
+                yield from self._invoke_prepared(function, args)
+        except ControlExhausted:
+            raise
+        except PlannerFailure as failure:
+            if failure.target is not None:
+                raise
+            self._last_failure = failure.message if failure.message is not None else NIL
+        finally:
+            arguments.close()
+
+    def _invoke_prepared(self, function: InterpreterFunction, args: tuple) -> EvalStream:
+        try:
+            gen = function.execute(args)
+            if function.effects == EffectPolicy.CALL:
+                yield from guard_effects(gen, self._trail)
+            else:
+                try:
+                    yield from gen
+                finally:
+                    gen.close()
+        except ControlExhausted:
+            raise
+        except PlannerFailure as failure:
+            if failure.target is not None:
+                raise
+            self._last_failure = failure.message if failure.message is not None else NIL
+
+    # ------------------------------------------------------------------
+    # Подготовка аргументов
+    # ------------------------------------------------------------------
+
+    def evaluate_arguments(self, nodes) -> ArgumentStream:
+        """Перебирает наборы значений для последовательности выражений."""
+        yield from self._bind_argument_values(LIST_ELEMENTS, nodes)
+
+    def bind_arguments(
+        self, name: str, schema: ArgumentSchema, nodes: list[FormNode],
+    ) -> ArgumentStream:
+        """Подготавливает и проверяет наборы аргументов по схеме обработчика."""
+        if schema.early_arity:
+            schema.check_arity(name, nodes)
+        gen = self._bind_argument_values(schema, nodes)
+        try:
+            for values in gen:
+                if isinstance(values, ControlRequest):
+                    yield values
+                    continue
+                yield schema.validate(values, ArgumentContext(name, self._float_digits))
+        finally:
+            gen.close()
+
+    def _bind_argument_values(
+        self,
+        schema: ArgumentSchema,
+        nodes: list[FormNode],
+        index: int = 0,
+        values: tuple[FormNode | Value, ...] = (),
+    ) -> ArgumentStream:
+        # Последовательности RAW (например, тело PROG) не создают точек выбора.
+        start = index
+        while index < len(nodes) and schema.get_argument(index).mode == ArgumentMode.RAW:
+            index += 1
+        if index != start:
+            values += tuple(nodes[start:index])
+        if index == len(nodes):
+            yield values
+            return
+        gen = self.evaluate(nodes[index])
+        try:
+            for item in gen:
+                if isinstance(item, ControlRequest):
+                    yield item
+                    continue
+                yield from self._bind_argument_values(schema, nodes, index + 1, values + (item,))
+        finally:
+            gen.close()
+
+    # ------------------------------------------------------------------
+    # Сопоставление образцов и вызов сопоставителей
+    # ------------------------------------------------------------------
+
+    def match(self, pattern: FormNode, value: Value) -> MatchTask:
+        """Принимает первый булев результат сопоставления."""
+        return (yield from match_bt(pattern, value, self))
+
+    def match_results(self, pattern: FormNode, value: Value) -> MatchStream:
+        """Перебирает результаты сопоставления значения с образцом."""
+        yield from successful_matches(pattern_results(pattern, value, self), self)
+
+    def match_list(self, patterns: list[FormNode], items: list[Value]) -> MatchStream:
+        """Сопоставляет последовательность образцов с элементами списка."""
+        yield from match_list_patterns(patterns, items, self)
+
+    def match_call(self, pattern: CallNode, subject: Value, *, allow_function: bool) -> MatchStream:
+        """Выполняет сопоставитель или проверяет результат вызова, если это разрешено."""
+        if not isinstance(pattern.head, IdentNode):
+            yield False
+            return
+        if not pattern.head.name and not pattern.args:
+            yield True
+            return
+        matcher = self._matchers.get(pattern.head.name)
+        if matcher is not None:
+            with closing(matcher.get_arguments(pattern.args)) as arguments:
+                for args in arguments:
+                    if isinstance(args, ControlRequest):
+                        yield args
+                    else:
+                        yield from guard_effects(matcher.match(subject, args), self._trail)
+        elif allow_function:
+            with closing(self.evaluate(pattern)) as values:
+                for item in values:
+                    yield item if isinstance(item, ControlRequest) else item == subject
+        else:
+            yield False
+
+    def match_t(self, goal: ScopedTPattern, head: ScopedTPattern) -> bool:
+        """Сопоставляет цель с заголовком теоремы с учётом их областей видимости."""
+        return match_t(goal, head, self._trail)
+
+    # ------------------------------------------------------------------
+    # Проверка свойств
+    # ------------------------------------------------------------------
+
+    def test_properties(
+        self, read_properties: Callable[[], dict[str, Value] | None], patterns: list[FormNode],
+    ) -> MatchStream:
+        """Сопоставляет значения свойств с образцами из TEST."""
+        yield from successful_matches(self._test_pairs(read_properties, patterns), self)
+
+    def _test_pairs(self, read_properties, patterns) -> MatchStream:
+        if not patterns:
+            yield True
+            return
+        name_node, pattern, *rest = patterns
+        with closing(self.evaluate(name_node)) as names:
+            for item in names:
+                if isinstance(item, ControlRequest):
+                    yield item
+                    continue
+                name = as_ident(item, float_digits=self._float_digits)
+                if _is_segmented(pattern):
+                    raise PlannerRuntimeError("TEST: требуется простой образец")
+                properties = read_properties()
+                if properties is None:
+                    yield False
+                    continue
+                with closing(self.match_results(pattern, deepcopy(properties.get(name, NIL)))) as matches:
+                    for result in matches:
+                        if isinstance(result, ControlRequest) or not result:
+                            yield result
+                        else:
+                            yield from self._test_pairs(read_properties, rest)
+
+    # ------------------------------------------------------------------
+    # Поиск в базе данных и применение теорем к фактам
+    # ------------------------------------------------------------------
+
+    def resolve_pattern(self, node: FormNode) -> LListNode:
+        """Получает L-список образца напрямую или из локальной переменной."""
+        if isinstance(node, VarRefNode) and node.mode == VarMode.READ and not node.segmented:
+            node = codec.value_to_pattern(self.env.get_local(node.name))
+        if not isinstance(node, LListNode):
+            raise PlannerRuntimeError("Поиск: образец должен быть L-списком или .переменной")
+        return node
+
+    def search(
+        self, pattern: LListNode, tests: list[FormNode], first_only: bool = False,
+    ) -> EvalStream:
+        """Выдаёт подходящие утверждения базы или останавливается на первом совпадении.
+
+        Поиск для вложенных вычислений; ControlExhausted передаётся вызывающему.
+        """
+        yield from search_records(pattern, tests, self, first_only=first_only)
+
+    def fact_theorems(
+        self, fact: PlannerList, recommendation: FormNode, kind: TheoremType, name: str,
+    ) -> EvalStream:
+        """Выполняет применимые к факту теоремы по заданной рекомендации."""
+        yield from call_fact_theorems(fact, recommendation, self, kind, name)
+
+    # ------------------------------------------------------------------
+    # Запуск программы
     # ------------------------------------------------------------------
 
     def run(self, program: ProgramNode) -> None:
+        """Выполняет программу с отдельной базой данных на каждый запуск."""
         self._trail.discard_to(0)
         self.database = Database()
         try:
@@ -64,13 +319,14 @@ class PlannerInterpreter:
                 msg = f.message if f.message else NIL
                 self._last_failure = msg
                 print(f"=НЕУСПЕХ= {codec.repr_value(msg, self._float_digits)}")
-        
+
     # ------------------------------------------------------------------
-    # Внутренние методы
+    # Вычисление форм и последовательностей
     # ------------------------------------------------------------------
 
     def eval_form(self, node: FormNode) -> Value:
-        gen = self.eval_form_bt(node)
+        """Принимает первый результат формы и закрывает её поток."""
+        gen = self.evaluate(node)
         try:
             item = next(gen)
             if isinstance(item, ControlRequest):
@@ -81,68 +337,20 @@ class PlannerInterpreter:
         finally:
             gen.close()
 
-    def eval_first_bt(self, node: FormNode) -> Generator[ControlRequest, None, Value]:
-        """Возвращает первое обычное значение и закрывает генератор вычисления формы.
-
-        До получения значения передаёт запросы управления наружу через yield.
-        Оставшиеся альтернативы не перебираются; эффекты принятой ветки сохраняются.
-        """
-        return (yield from self._first_value_bt(self.eval_form_bt(node)))
-
-    def _first_value_bt(self, gen: EvalStream) -> Generator[ControlRequest, None, Value]:
-        transferred = False
-        try:
-            for item in gen:
-                if isinstance(item, ControlRequest):
-                    transferred = True
-                    yield item
-                    continue
-                return item
-            if transferred:
-                raise ControlExhausted()
-            raise PlannerFailure(message=self._last_failure or NIL)
-        finally:
-            gen.close()
-
-    def _forward_call_results(self, gen: EvalStream, segmented: bool) -> EvalStream:
-        try:
-            for item in gen:
-                if isinstance(item, ControlRequest):
-                    yield item
-                elif segmented:
-                    yield PlannerList(elements=segment_value(item), kind=BracketKind.ROUND)
-                else:
-                    yield item
-        finally:
-            gen.close()
-
-    def _eval_values_bt(self, nodes, index=0, values=(), unevaluated=()) -> Generator[list | ControlRequest, None, None]:
-        if index == len(nodes):
-            yield list(values)
-            return
-        if index in unevaluated:
-            yield from self._eval_values_bt(nodes, index + 1, values + (nodes[index],), unevaluated)
-            return
-        gen = self.eval_form_bt(nodes[index])
-        try:
-            for item in gen:
-                if isinstance(item, ControlRequest):
-                    yield item
-                    continue
-                yield from self._eval_values_bt(nodes, index + 1, values + (item,), unevaluated)
-        finally:
-            gen.close()
-
     def _eval_llist(self, node: LListNode) -> EvalStream:
         elements = []
         for elem in node.elements:
             if isinstance(elem, VarRefNode) and elem.segmented and elem.mode == VarMode.ASSIGN:
                 raise PlannerRuntimeError("!*X в списке недопустимо")
-            if (isinstance(elem, CallNode) and elem.segmented and not elem.args
-                    and isinstance(elem.head, IdentNode) and not elem.head.name):
+            # При вычислении списка <> ничего не добавляет.
+            # В образце <> сопоставляется с сегментом любой длины.
+            if (
+                isinstance(elem, CallNode) and elem.segmented and not elem.args
+                and isinstance(elem.head, IdentNode) and not elem.head.name
+            ):
                 continue
             elements.append(elem)
-        gen = self._eval_values_bt(elements)
+        gen = self.evaluate_arguments(elements)
         try:
             for values in gen:
                 if isinstance(values, ControlRequest):
@@ -158,12 +366,13 @@ class PlannerInterpreter:
         finally:
             gen.close()
 
-    def eval_form_bt(self, node: FormNode) -> EvalStream:
+    def evaluate(self, node: FormNode) -> EvalStream:
+        """Вычисляет узел AST и выдаёт результаты и управляющие запросы."""
         if isinstance(node, CallNode):
             if isinstance(node.head, IdentNode):
-                yield from self._eval_call_bt(node.head.name, node)
+                yield from self.call(node.head.name, node.args, segmented=node.segmented)
                 return
-            head_gen = self.eval_form_bt(node.head)
+            head_gen = self.evaluate(node.head)
             try:
                 for fn_name in head_gen:
                     if not isinstance(fn_name, str):
@@ -171,7 +380,7 @@ class PlannerInterpreter:
                             f"Голова вызова должна вычисляться в идентификатор, "
                             f"получено: {codec.repr_value(fn_name, self._float_digits)!r}"
                         )
-                    yield from self._eval_call_bt(fn_name, node)
+                    yield from self.call(fn_name, node.args, segmented=node.segmented)
             finally:
                 head_gen.close()
             return
@@ -217,74 +426,12 @@ class PlannerInterpreter:
 
         raise PlannerRuntimeError(f"Неизвестный тип узла: {type(node)}")
 
-    def _eval_call_bt(self, fn_name: str, node: CallNode) -> EvalStream:
-        if fn_name in self._bt_fsubrs:
-            try:
-                yield from self._forward_call_results(self._bt_fsubrs[fn_name](node.args), node.segmented)
-            except ControlExhausted:
-                return
-            except PlannerFailure as failure:
-                if failure.target is not None:
-                    raise
-                self._last_failure = failure.message if failure.message is not None else NIL
-            return
-
-        if fn_name in self._subrs or fn_name in self._bt_subrs:
-            yield from self._forward_call_results(self._eval_subr_bt(fn_name, node.args), node.segmented)
-            return
-
-        if fn_name in self._functions:
-            yield from self._forward_call_results(self._call_user_function_bt(self._functions[fn_name], node.args), node.segmented)
-            return
-
-        raise PlannerRuntimeError(f"Неизвестная функция: '{fn_name}'")
-
-    def _eval_subr_bt(
-        self, fn_name: str, raw_args: list[FormNode]
-    ) -> EvalStream:
-        yield from self._eval_subr_args_bt(fn_name, raw_args, 0, [])
-
-    def _eval_subr_args_bt(
-        self,
-        fn_name: str,
-        raw_args: list[FormNode],
-        i: int,
-        evaled: list[Value],
-    ) -> EvalStream:
-        if i == len(raw_args):
-            mark = self._trail.mark()
-            try:
-                if fn_name in self._bt_subrs:
-                    yield from self._bt_subrs[fn_name](evaled)
-                else:
-                    yield self._subrs[fn_name](evaled)
-                # Когда снова позовем генератор,
-                # откатываем побочные эффекты предыдщего вызова
-                self._trail.undo_to(mark)
-            except PlannerFailure as f:
-                self._trail.undo_to(mark)
-                if f.target is not None:
-                    raise
-                self._last_failure = f.message if f.message is not None else NIL
-            # Тут неявно вызовется StopIteration из-за чего будет развивать
-            # другую "ветку" генераторов
-            return
-        gen = self.eval_form_bt(raw_args[i])
-        try:
-            for item in gen:
-                if isinstance(item, ControlRequest):
-                    yield item
-                    continue
-                yield from self._eval_subr_args_bt(fn_name, raw_args, i + 1,
-                                                   evaled + [item])
-        finally:
-            gen.close()
-
-    def _eval_body_bt(self, nodes: list[FormNode]) -> EvalStream:
+    def evaluate_body(self, nodes: Sequence[FormNode]) -> EvalStream:
+        """Перебирает результаты последовательности форм слева направо."""
         if not nodes:
             yield NIL
             return
-        gen = self.eval_form_bt(nodes[0])
+        gen = self.evaluate(nodes[0])
         try:
             for item in gen:
                 if isinstance(item, ControlRequest):
@@ -293,46 +440,71 @@ class PlannerInterpreter:
                 if len(nodes) == 1:
                     yield item
                 else:
-                    yield from self._eval_body_bt(nodes[1:])
+                    yield from self.evaluate_body(nodes[1:])
         finally:
             gen.close()
 
-    def _eval_prog_bt(
+    # ------------------------------------------------------------------
+    # Локальные кадры и выполнение PROG
+    # ------------------------------------------------------------------
+
+    def initial_bindings(self, declarations: Sequence[FormNode], name: str) -> InitialBindingsStream:
+        """
+        Перебирает наборы начальных привязок в области вызывающей формы.
+        Инициализаторы вычисляются слева направо
+        """
+        def bind(
+            index: int, names: tuple[str, ...], bindings: dict[str, Value],
+        ) -> InitialBindingsStream:
+            if index == len(declarations):
+                yield names, bindings
+                return
+            decl = declarations[index]
+            if isinstance(decl, IdentNode):
+                yield from bind(index + 1, (*names, decl.name), bindings)
+            elif isinstance(decl, LListNode) and len(decl.elements) == 2:
+                variable, initial = decl.elements
+                if not isinstance(variable, IdentNode):
+                    raise PlannerRuntimeError(f"{name}: имя переменной должно быть идентификатором")
+                with closing(self.evaluate(initial)) as choices:
+                    for item in choices:
+                        if isinstance(item, ControlRequest):
+                            yield item
+                        else:
+                            yield from bind(index + 1, (*names, variable.name),
+                                            {**bindings, variable.name: item})
+            elif name == "FIND":
+                yield from bind(index + 1, names, bindings)
+            else:
+                raise PlannerRuntimeError(f"{name}: неверное объявление переменной: {decl!r}")
+
+        yield from bind(0, (), {})
+
+    def evaluate_prog(
         self,
-        declared_names: list[str],
+        declared_names: Sequence[str],
         init_bindings: dict[str, Value],
         labels: dict[str, int],
-        body_nodes: list[FormNode],
+        body_nodes: Sequence[FormNode],
     ) -> EvalStream:
-        frame_index = len(self.env._frames)
-        frame = self.env.push_frame(
-            declared=declared_names, bindings=init_bindings,
-            labels=labels, is_prog=True,
+        """Выполняет тело PROG в новом кадре с локальными переменными и метками."""
+        frame = Frame(
+            declared=set(declared_names), bindings=dict(init_bindings),
+            labels=labels or {}, is_prog=True,
         )
-        gen = self._eval_prog_body_bt(frame, body_nodes, 0, NIL)
-        try:
-            for item in gen:
-                if isinstance(item, ControlRequest):
-                    yield item
-                    continue
-                # Скрываем кадры PROG на время выполнения вызывающего кода.
-                suspended = self.env._frames[frame_index:]
-                del self.env._frames[frame_index:]
-                try:
-                    yield item
-                finally:
-                    self.env._frames.extend(suspended)
-        finally:
-            gen.close()
-            self.env.pop_frame()
+        yield from eval_in_frame(
+            self.env, frame,
+            lambda active: self.evaluate_prog_body(active, body_nodes, 0, NIL),
+        )
 
-    def _eval_prog_body_bt(
+    def evaluate_prog_body(
         self,
         frame: Frame,
-        body_nodes: list[FormNode],
+        body_nodes: Sequence[FormNode],
         index: int,
         last_val: Value,
     ) -> EvalStream:
+        """Продолжает PROG с указанной формы и обрабатывает переходы своего кадра."""
         while index < len(body_nodes):
             node = body_nodes[index]
             if not (isinstance(node, IdentNode) and node.name in frame.labels):
@@ -342,95 +514,45 @@ class PlannerInterpreter:
             yield last_val
             return
 
-        gen = self.eval_form_bt(body_nodes[index])
+        gen = self.evaluate(body_nodes[index])
         try:
             for item in gen:
                 if isinstance(item, ControlRequest):
                     if item.target is not frame:
                         yield item
                     elif isinstance(item, GoRequest):
-                        yield from self._eval_prog_body_bt(frame, body_nodes, item.index, last_val)
+                        yield from self.evaluate_prog_body(frame, body_nodes, item.index, last_val)
                     elif isinstance(item, ReturnRequest):
                         yield item.value
                     else:
                         raise PlannerRuntimeError("Неизвестный управляющий запрос")
                 else:
-                    yield from self._eval_prog_body_bt(frame, body_nodes, index + 1, item)
+                    yield from self.evaluate_prog_body(frame, body_nodes, index + 1, item)
         except PlannerFailure as failure:
             if failure.target is not None:
                 raise
         finally:
             gen.close()
 
-    def _call_user_function_bt(
-        self, fn: PlannerFunction, raw_args: list[FormNode]
-    ) -> EvalStream:
-        if isinstance(fn.params, SimpleParam):
-            declared = [fn.params.name]
-            unevaluated = tuple(range(len(raw_args))) if fn.params.unevaluated else ()
-        elif isinstance(fn.params, ListParams):
-            if len(fn.params.params) != len(raw_args):
-                raise PlannerRuntimeError(
-                    f"Функция '{fn.name}': ожидалось "
-                    f"{len(fn.params.params)} аргументов, получено {len(raw_args)}"
-                )
-            declared = [name for name, _ in fn.params.params]
-            unevaluated = tuple(i for i, (_, raw) in enumerate(fn.params.params) if raw)
-        else:
-            raise PlannerRuntimeError("Неверная спецификация параметров")
-        gen = self._eval_values_bt(raw_args, unevaluated=unevaluated)
-        try:
-            for values in gen:
-                if isinstance(values, ControlRequest):
-                    yield values
-                    continue
-                if isinstance(fn.params, SimpleParam):
-                    bindings = {fn.params.name: PlannerList(elements=values, kind=BracketKind.ROUND)}
-                else:
-                    bindings = dict(zip(declared, values))
-                yield from self._call_user_body_bt(fn, declared, bindings)
-        finally:
-            gen.close()
+    # ------------------------------------------------------------------
+    # Неуспех, присваивание и журнал отмены
+    # ------------------------------------------------------------------
 
-    def _call_user_body_bt(self, fn, declared, bindings) -> EvalStream:
-        frame_index = len(self.env._frames)
-        self.env.push_frame(declared, bindings, is_function=True)
-        gen = self.eval_form_bt(fn.body)
-        try:
-            for item in gen:
-                if isinstance(item, ControlRequest):
-                    yield item
-                    continue
-                # Скрываем кадр функции на время вычисления соседних аргументов.
-                suspended = self.env._frames[frame_index:]
-                del self.env._frames[frame_index:]
-                try:
-                    yield item
-                finally:
-                    self.env._frames.extend(suspended)
-        finally:
-            gen.close()
-            self.env.pop_frame()
+    def fail(self, message: Value, target: str | None = None) -> Never:
+        """Запоминает сообщение и возбуждает сигнал неуспеха с указанной целью."""
+        self._last_failure = message
+        raise PlannerFailure(message=message, target=target)
 
-    def _eval_first_args_bt(self, raw_args) -> Generator[ControlRequest, None, list[Value]]:
-        values = []
-        for node in raw_args:
-            values.append((yield from self.eval_first_bt(node)))
-        return values
+    def assign_local(self, name: str, value: Value) -> EvalStream:
+        """Записывает локальное значение с возможностью отката и выдаёт его."""
+        self._record_undo_local(name)
+        self.env.set_local(name, value)
+        yield value
 
     def _record_undo_local(self, name: str) -> None:
-        for frame in reversed(self.env._frames):
-            if name in frame.declared:
-                if name in frame.bindings:
-                    old = frame.bindings[name]
-                    self._trail.push_undo(
-                        lambda f=frame, n=name, o=old: f.bindings.__setitem__(n, o)
-                    )
-                else:
-                    self._trail.push_undo(
-                        lambda f=frame, n=name: f.bindings.pop(n, None)
-                    )
-                return
+        if self.env.is_bound(name):
+            self.env.resolve_local(name).record_undo(self._trail)
+            return
         # Переменная нигде не описана
         self._trail.push_undo(lambda: None)
 

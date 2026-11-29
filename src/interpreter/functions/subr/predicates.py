@@ -1,76 +1,38 @@
-from src.interpreter.values import NIL, T, PlannerList, BracketKind, ScaleValue, _is_true, Value
+from src.interpreter.control_flow import EvalStream
+from src.interpreter.functions.arguments import ArgumentSchema
+from src.interpreter.functions.base import InterpreterFunction
+from src.interpreter.values import BracketKind, NIL, PlannerList, ScaleValue, T, _is_true
 
 
-def _bool(cond: bool) -> Value:
-    return T if cond else NIL
+class Predicate(InterpreterFunction):
+    signature = ArgumentSchema.subr(rest="operands")
 
+    def __init__(self, interpreter, name, predicate, *, aliases=()):
+        super().__init__(interpreter)
+        self.name = name
+        self.predicate = predicate
+        self.aliases = aliases
 
-def id_(args: list) -> Value:
-    return _bool(len(args) == 1 and isinstance(args[0], str))
-
-
-def num(args: list) -> Value:
-    return _bool(len(args) == 1 and isinstance(args[0], (int, float)) and not isinstance(args[0], bool))
-
-
-def int_(args: list) -> Value:
-    return _bool(len(args) == 1 and isinstance(args[0], int) and not isinstance(args[0], bool))
-
-
-def real(args: list) -> Value:
-    return _bool(len(args) == 1 and isinstance(args[0], float))
-
-
-def scale(args: list) -> Value:
-    return _bool(len(args) == 1 and isinstance(args[0], ScaleValue))
-
-
-def atom(args: list) -> Value:
-    return _bool(len(args) == 1 and not isinstance(args[0], PlannerList))
-
-
-def list_(args: list) -> Value:
-    return _bool(len(args) == 1 and isinstance(args[0], PlannerList) and args[0].kind == BracketKind.ROUND)
-
-
-def listr(args: list) -> Value:
-    return _bool(len(args) == 1 and isinstance(args[0], PlannerList))
-
-
-def listp(args: list) -> Value:
-    return _bool(len(args) == 1 and isinstance(args[0], PlannerList) and args[0].kind == BracketKind.SQUARE)
-
-
-def lists(args: list) -> Value:
-    return _bool(len(args) == 1 and isinstance(args[0], PlannerList) and args[0].kind == BracketKind.ANGLE)
-
-
-def empty(args: list) -> Value:
-    return _bool(len(args) == 1 and isinstance(args[0], PlannerList) and len(args[0].elements) == 0)
-
-
-def var(args: list) -> Value:
-    return NIL
-
-
-def not_(args: list) -> Value:
-    if len(args) == 1:
-        return T if not _is_true(args[0]) else NIL
-    return NIL
+    def execute(self, args: tuple) -> EvalStream:
+        yield T if len(args) == 1 and self.predicate(args[0]) else NIL
 
 
 def register(interp) -> None:
-    interp._subrs["ID"]     = id_
-    interp._subrs["NUM"]    = num
-    interp._subrs["INT"]    = int_
-    interp._subrs["REAL"]   = real
-    interp._subrs["SCALE"]  = scale
-    interp._subrs["ATOM"]   = atom
-    interp._subrs["ATOMIC"] = atom
-    interp._subrs["LIST"]   = list_
-    interp._subrs["LISTR"]  = listr
-    interp._subrs["LISTP"]  = listp
-    interp._subrs["LISTS"]  = lists
-    interp._subrs["EMPTY"]  = empty
-    interp._subrs["VAR"]    = var
-    interp._subrs["NOT"]    = not_
+    predicates = {
+        "ID": lambda v: isinstance(v, str),
+        "NUM": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+        "INT": lambda v: isinstance(v, int) and not isinstance(v, bool),
+        "REAL": lambda v: isinstance(v, float),
+        "SCALE": lambda v: isinstance(v, ScaleValue),
+        "LISTR": lambda v: isinstance(v, PlannerList),
+        "LIST": lambda v: isinstance(v, PlannerList) and v.kind == BracketKind.ROUND,
+        "LISTP": lambda v: isinstance(v, PlannerList) and v.kind == BracketKind.SQUARE,
+        "LISTS": lambda v: isinstance(v, PlannerList) and v.kind == BracketKind.ANGLE,
+        "EMPTY": lambda v: isinstance(v, PlannerList) and not v.elements,
+        "VAR": lambda v: False,
+        "NOT": lambda v: not _is_true(v),
+    }
+    for name, predicate in predicates.items():
+        interp.register(Predicate(interp, name, predicate))
+    interp.register(Predicate(interp, "ATOM", lambda v: not isinstance(v, PlannerList),
+                              aliases=("ATOMIC",)))

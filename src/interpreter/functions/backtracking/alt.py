@@ -1,56 +1,50 @@
-from src.interpreter.control_flow import ControlRequest
+from contextlib import closing
+
+from src.interpreter.control_flow import ControlRequest, EvalStream, guard_effects
+from src.interpreter.functions.arguments import Argument, ArgumentMode, ArgumentSchema, Rest
+from src.interpreter.functions.base import EffectPolicy, InterpreterFunction
 from src.interpreter.signals import PlannerFailure
-from src.interpreter.errors import PlannerRuntimeError
 from src.interpreter.values import NIL
 
 
-def alt(raw_args: list, interp):
-    for expr in raw_args:
-        mark = interp._trail.mark()
+def _alternatives(forms, interp, target=None) -> EvalStream:
+    for expr in forms:
         try:
-            gen = interp.eval_form_bt(expr)
-            try:
-                for item in gen:
-                    yield item
-                    if not isinstance(item, ControlRequest):
+            with closing(guard_effects(interp.evaluate(expr), interp._trail)) as choices:
+                for item in choices:
+                    if isinstance(item, ControlRequest):
+                        yield item
+                    else:
+                        # Префикс вложенной формы принадлежит её генератору.
+                        mark = interp._trail.mark()
+                        yield item
                         interp._trail.undo_to(mark)
-            finally:
-                gen.close()
         except PlannerFailure as f:
-            interp._trail.undo_to(mark)
-            if f.target is not None:
+            if f.target is not None and f.target != target:
                 raise
             interp._last_failure = f.message if f.message is not None else NIL
 
 
-def fp(raw_args: list, interp):
-    if not raw_args:
-        raise PlannerRuntimeError("FP: нужно имя развилки и хотя бы одна альтернатива")
+class Alt(InterpreterFunction):
+    name = "ALT"
+    signature = ArgumentSchema.fsubr(rest="alternatives")
+    effects = EffectPolicy.CUSTOM
 
-    name = str((yield from interp.eval_first_bt(raw_args[0])))
-    alt_args = raw_args[1:]
+    def execute(self, args: tuple) -> EvalStream:
+        interp = self.interpreter
+        yield from _alternatives(args, interp)
 
-    for expr in alt_args:
-        mark = interp._trail.mark()
-        try:
-            gen = interp.eval_form_bt(expr)
-            try:
-                for item in gen:
-                    yield item
-                    if not isinstance(item, ControlRequest):
-                        interp._trail.undo_to(mark)
-            finally:
-                gen.close()
-        except PlannerFailure as f:
-            interp._trail.undo_to(mark)
-            if f.target == name:
-                interp._last_failure = f.message if f.message is not None else NIL
-            elif f.target is not None:
-                raise
-            else:
-                interp._last_failure = f.message if f.message is not None else NIL
+
+class Fp(InterpreterFunction):
+    name = "FP"
+    signature = ArgumentSchema(positional=(Argument("name"),),
+                               rest=Rest("alternatives", ArgumentMode.RAW), early_arity=True)
+    effects = EffectPolicy.CUSTOM
+
+    def execute(self, args: tuple) -> EvalStream:
+        yield from _alternatives(args[1:], self.interpreter, target=str(args[0]))
 
 
 def register(interp) -> None:
-    interp._bt_fsubrs["ALT"] = lambda raw: alt(raw, interp)
-    interp._bt_fsubrs["FP"]  = lambda raw: fp(raw, interp)
+    interp.register(Alt(interp))
+    interp.register(Fp(interp))

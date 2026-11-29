@@ -1,73 +1,105 @@
-from src.parser.ast.nodes import LListNode, IdentNode
+from contextlib import closing
+
+from src.interpreter.control_flow import ControlRequest, eval_in_frame
+from src.interpreter.env import Frame
 from src.interpreter.errors import PlannerRuntimeError
-from src.interpreter.functions.matching.core import match_bt
+from src.interpreter.functions.arguments import ArgumentSchema
+from src.interpreter.functions.base import InterpreterMatcher, MatchStream
+from src.interpreter.functions.matching.core import match_pairs
+from src.parser.ast.nodes import IdentNode, LListNode
 
 
-def _non(args, expr, interp):
-    if not args:
-        raise PlannerRuntimeError("NON: нужен образец")
-    mark = interp._trail.mark()
-    result = (yield from match_bt(args[0], expr, interp))
-    interp._trail.undo_to(mark)
-    return not result
+class NonMatcher(InterpreterMatcher):
+    name = "NON"
+    signature = ArgumentSchema.fsubr("pattern", rest="patterns")
 
-
-def _et(args, expr, interp):
-    for pat in args:
+    def match(self, expr, args) -> MatchStream:
+        interp = self.interpreter
         mark = interp._trail.mark()
-        if not (yield from match_bt(pat, expr, interp)):
-            interp._trail.undo_to(mark)
-            return False
-    return True
-
-
-def _same(args, expr, interp):
-    if not args:
-        raise PlannerRuntimeError("SAME: нужен список переменных")
-    vars_node = args[0]
-    pat_args = args[1:]
-    if not isinstance(vars_node, LListNode):
-        raise PlannerRuntimeError("SAME: первый аргумент — список переменных")
-    local_names = [
-        n.name for n in vars_node.elements
-        if isinstance(n, IdentNode)
-    ]
-    interp.env.push_frame(local_names, {})
-    try:
-        return (yield from _et(pat_args, expr, interp))
-    finally:
-        interp.env.pop_frame()
-
-
-def _aut(args, expr, interp):
-    for pat in args:
-        mark = interp._trail.mark()
-        if (yield from match_bt(pat, expr, interp)):
-            return True
+        with closing(interp.match_results(args[0], expr)) as choices:
+            for item in choices:
+                if isinstance(item, ControlRequest):
+                    yield item
+                else:
+                    break
+            else:
+                return
         interp._trail.undo_to(mark)
-    return False
+        yield not item
 
 
-def _when(args, expr, interp):
-    for clause_node in args:
-        if not isinstance(clause_node, LListNode) or not clause_node.elements:
-            raise PlannerRuntimeError("WHEN: клауза должна быть списком")
-        cond_pat = clause_node.elements[0]
-        body_pats = clause_node.elements[1:]
-        mark = interp._trail.mark()
-        if (yield from match_bt(cond_pat, expr, interp)):
-            for bp in body_pats:
-                if not (yield from match_bt(bp, expr, interp)):
-                    interp._trail.undo_to(mark)
-                    return False
-            return True
-        interp._trail.undo_to(mark)
-    return False
+def match_all(args, expr, interp) -> MatchStream:
+    yield from match_pairs(args, [expr] * len(args), interp)
 
 
-def register(matchers: dict, interp) -> None:
-    matchers["NON"]  = lambda args, expr: _non(args, expr, interp)
-    matchers["ET"]   = lambda args, expr: (yield from _et(args, expr, interp))
-    matchers["SAME"] = lambda args, expr: _same(args, expr, interp)
-    matchers["AUT"]  = lambda args, expr: _aut(args, expr, interp)
-    matchers["WHEN"] = lambda args, expr: _when(args, expr, interp)
+class EtMatcher(InterpreterMatcher):
+    name = "ET"
+    signature = ArgumentSchema.fsubr(rest="patterns")
+
+    def match(self, expr, args) -> MatchStream:
+        interp = self.interpreter
+        yield from match_all(args, expr, interp)
+
+
+class SameMatcher(InterpreterMatcher):
+    name = "SAME"
+    signature = ArgumentSchema.fsubr("variables", rest="patterns")
+
+    def match(self, expr, args) -> MatchStream:
+        interp = self.interpreter
+        vars_node = args[0]
+        pat_args = args[1:]
+        if not isinstance(vars_node, LListNode):
+            raise PlannerRuntimeError("SAME: первый аргумент — список переменных")
+        local_names = [
+            n.name for n in vars_node.elements
+            if isinstance(n, IdentNode)
+        ]
+        frame = Frame(declared=set(local_names))
+        yield from eval_in_frame(interp.env, frame, lambda _: match_all(pat_args, expr, interp))
+
+
+class AutMatcher(InterpreterMatcher):
+    name = "AUT"
+    signature = ArgumentSchema.fsubr(rest="patterns")
+
+    def match(self, expr, args) -> MatchStream:
+        interp = self.interpreter
+        for pat in args:
+            with closing(interp.match_results(pat, expr)) as choices:
+                for item in choices:
+                    if item is False:
+                        break
+                    yield item
+                else:
+                    return
+        yield False
+
+
+class WhenMatcher(InterpreterMatcher):
+    name = "WHEN"
+    signature = ArgumentSchema.fsubr(rest="patterns")
+
+    def match(self, expr, args) -> MatchStream:
+        interp = self.interpreter
+        for clause_node in args:
+            if not isinstance(clause_node, LListNode) or not clause_node.elements:
+                raise PlannerRuntimeError("WHEN: клауза должна быть списком")
+            cond_pat = clause_node.elements[0]
+            body_pats = clause_node.elements[1:]
+            with closing(interp.match_results(cond_pat, expr)) as choices:
+                for item in choices:
+                    if item is False:
+                        break
+                    if isinstance(item, ControlRequest):
+                        yield item
+                    else:
+                        yield from match_all(body_pats, expr, interp)
+                else:
+                    return
+        yield False
+
+
+def register(interp) -> None:
+    for matcher in (NonMatcher, EtMatcher, SameMatcher, AutMatcher, WhenMatcher):
+        interp.register(matcher(interp))

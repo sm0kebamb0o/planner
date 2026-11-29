@@ -1,41 +1,67 @@
-from src.interpreter.values import NIL, Value
+from contextlib import closing
+from dataclasses import dataclass
+
+from src.interpreter.values import NIL
 from src.interpreter.errors import PlannerRuntimeError
-from src.interpreter.signals import PlannerFailure
-from src.interpreter.control_flow import EvalStream, ControlExhausted
+from src.interpreter.control_flow import ControlRequest, EvalStream, guard_effects
 from src.parser.ast.nodes import LListNode
+from src.interpreter.functions.arguments import ArgumentContext, ArgumentMode, ArgumentSchema, Rest
+from src.interpreter.functions.base import EffectPolicy, InterpreterFunction
 
 
-def if_(raw_args: list, interp) -> EvalStream:
-    """IF (cond1 e11 ... e1m) (cond2 ...) ... — условный с F-точкой."""
-    for clause_node in raw_args:
-        if not isinstance(clause_node, LListNode) or not clause_node.elements:
-            raise PlannerRuntimeError("IF: клауза должна быть непустым списком")
+@dataclass(frozen=True)
+class Clause:
+    """Отложенная проверка: IF не рассматривает недостигнутые клаузы."""
 
-        cond_node  = clause_node.elements[0]
-        body_nodes = clause_node.elements[1:]
-        mark = interp._trail.mark()
+    node: object
+    function_name: str
 
-        try:
-            cond_val = (yield from interp.eval_first_bt(cond_node))
-            interp._trail.discard_to(mark)
-            if not body_nodes:
-                yield cond_val
+    def forms(self) -> list:
+        if not isinstance(self.node, LListNode) or not self.node.elements:
+            raise PlannerRuntimeError(f"{self.function_name}: клауза должна быть непустым списком")
+        return self.node.elements
+
+
+def clause(value: object, context: ArgumentContext) -> Clause:
+    return Clause(value, context.function_name)
+
+
+class If(InterpreterFunction):
+    name = "IF"
+    signature = ArgumentSchema(
+        rest=Rest("clauses", mode=ArgumentMode.RAW, validator=clause),
+        early_arity=True,
+    )
+    effects = EffectPolicy.CUSTOM
+
+    def execute(self, args: tuple) -> EvalStream:
+        interp = self.interpreter
+        for clause in args:
+            reached = False
+            with closing(guard_effects(self._clause(clause.forms()), interp._trail)) as results:
+                for item in results:
+                    reached = True
+                    yield item
+            if reached:
                 return
-            val: Value = NIL
-            for node in body_nodes:
-                val = (yield from interp.eval_first_bt(node))
-            yield val
-            return
-        except PlannerFailure as f:
-            if isinstance(f, ControlExhausted):
-                raise
-            interp._trail.undo_to(mark)
-            if f.target is not None:
-                raise
-            continue
+        yield NIL
 
-    yield NIL
+    def _clause(self, forms) -> EvalStream:
+        interp = self.interpreter
+        condition, *body = forms
+        mark = interp._trail.mark()
+        with closing(interp.evaluate(condition)) as choices:
+            for item in choices:
+                if isinstance(item, ControlRequest):
+                    yield item
+                    continue
+                # IF фиксирует эффекты каждого успешного условия до запуска тела.
+                interp._trail.discard_to(mark)
+                if body:
+                    yield from guard_effects(interp.evaluate_body(body), interp._trail)
+                else:
+                    yield item
 
 
 def register(interp) -> None:
-    interp._bt_fsubrs["IF"] = lambda raw: if_(raw, interp)
+    interp.register(If(interp))

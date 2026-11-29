@@ -1,25 +1,58 @@
 from __future__ import annotations
 
+from contextlib import closing
 from functools import lru_cache
 
+from src.interpreter.control_flow import ControlExhausted, ControlRequest, EvalStream, guard_effects
 from src.interpreter.database import property_list
 from src.interpreter.errors import PlannerRuntimeError
 from src.interpreter.functions import codec
-from src.interpreter.functions.database.utils import _options, _pattern, _test
-from src.interpreter.functions.matching.core import match_bt, _is_segmented
-from src.interpreter.functions.utils import check_arity
+from src.interpreter.functions.arguments import Argument, ArgumentMode, ArgumentSchema
+from src.interpreter.functions.base import ArgumentStream, EffectPolicy, InterpreterFunction
+from src.interpreter.functions.database.utils import _options, record_properties
+from src.interpreter.functions.matching.core import _is_segmented
 from src.interpreter.signals import PlannerFailure
 from src.interpreter.values import BracketKind, PlannerList
-from src.parser.ast.nodes import FloatNode, IdentNode, IntNode, LListNode, ScaleNode
+from src.parser.ast.nodes import FloatNode, FormNode, IdentNode, IntNode, LListNode, ScaleNode
 
 
-def _search(args, interp, first_only=False):
+class Search(InterpreterFunction):
+    name = "SEARCH"
+    signature = ArgumentSchema(positional=(
+        Argument("pattern", mode=ArgumentMode.RAW),
+        Argument("test", mode=ArgumentMode.RAW, optional=True),
+    ), early_arity=True)
+    effects = EffectPolicy.CUSTOM
+    first_only = False
+
+    def get_arguments(self, raw_args: list[FormNode]) -> ArgumentStream:
+        gen = super().get_arguments(raw_args)
+        try:
+            for args in gen:
+                if isinstance(args, ControlRequest):
+                    yield args
+                    continue
+                options = _options(self.name, args[1:], {"TEST"})
+                pattern = self.interpreter.resolve_pattern(args[0])
+                yield pattern, options.get("TEST", [])
+        finally:
+            gen.close()
+
+    def execute(self, args: tuple) -> EvalStream:
+        pattern, tests = args
+        yield from self.interpreter.search(pattern, tests, first_only=self.first_only)
+
+
+class Search1(Search):
+    name = "SEARCH1"
+    first_only = True
+
+
+def search_records(pattern, tests, interp, first_only=False):
     name = "SEARCH1" if first_only else "SEARCH"
-    check_arity(name, args, 1, 2)
-    options = _options(name, args[1:], {"TEST"})
-    pattern = _pattern(args[0], interp)
     db = interp.database
     ids = db.ids()
+    transferred = found = False
 
     for record_id in ids:
         entry = db.get(record_id)
@@ -27,27 +60,44 @@ def _search(args, interp, first_only=False):
             continue
         mark = interp._trail.mark()
         try:
-            accepted = (yield from match_bt(pattern, entry.value, interp))
-            # Сопоставление может изменить базу; проверяем текущие свойства записи.
-            current = db.get(record_id)
-            accepted = (accepted and current is not None
-                        and (yield from _test(current.properties, options.get("TEST", []), interp)))
+            stream = _record_matches(pattern, tests, entry, db, interp)
+            with closing(guard_effects(stream, interp._trail)) as choices:
+                for item in choices:
+                    if isinstance(item, ControlRequest):
+                        transferred = True
+                        yield item
+                    else:
+                        found = True
+                        yield item
+                        if first_only:
+                            break
         except PlannerFailure as failure:
-            interp._trail.undo_to(mark)
-            if failure.target is not None:
+            if isinstance(failure, ControlExhausted) or failure.target is not None:
                 raise
-            accepted = False
-        except GeneratorExit:
-            raise
-        except BaseException:
+        if first_only and found:
+            # Закрытие приняло первый результат. Возобновление поиска его отменяет.
             interp._trail.undo_to(mark)
-            raise
-        if accepted:
-            yield entry.value
-        interp._trail.undo_to(mark)
-        if accepted and first_only:
             break
+    if transferred and not found:
+        raise ControlExhausted()
     interp._last_failure = name
+
+
+def _record_matches(pattern, tests, entry, db, interp):
+    with closing(interp.match_results(pattern, entry.value)) as matches:
+        for item in matches:
+            if isinstance(item, ControlRequest):
+                yield item
+            elif item:
+                checks = interp.test_properties(lambda: record_properties(db, entry.id), tests)
+                with closing(checks) as properties:
+                    for result in properties:
+                        if isinstance(result, ControlRequest):
+                            yield result
+                        elif result:
+                            current = db.get(entry.id)
+                            if current is not None:
+                                yield current.value
 
 
 def _partial(pattern, value):
@@ -75,15 +125,21 @@ def _partial(pattern, value):
     return walk(0, 0)
 
 
-def _candidates(args, interp):
-    check_arity("CANDIDATES", args, 1, 2)
-    if len(args) == 2 and (yield from interp.eval_first_bt(args[1])) != "ASSERT":
-        raise PlannerRuntimeError("CANDIDATES: пока поддерживается только тип ASSERT")
-    pattern = _pattern(args[0], interp)
-    elements = []
-    for record_id in interp.database.ids():
-        entry = interp.database.get(record_id)
-        if entry is not None and _partial(pattern, entry.value):
-            elements.extend([entry.value, property_list(entry.properties)])
-    yield PlannerList(elements)
+class Candidates(InterpreterFunction):
+    name = "CANDIDATES"
+    signature = ArgumentSchema(positional=(
+        Argument("pattern", ArgumentMode.RAW), Argument("kind", optional=True),
+    ), early_arity=True)
+    effects = EffectPolicy.CUSTOM
 
+    def execute(self, args: tuple) -> EvalStream:
+        interp = self.interpreter
+        if len(args) == 2 and args[1] != "ASSERT":
+            raise PlannerRuntimeError("CANDIDATES: пока поддерживается только тип ASSERT")
+        pattern = interp.resolve_pattern(args[0])
+        elements = []
+        for record_id in interp.database.ids():
+            entry = interp.database.get(record_id)
+            if entry is not None and _partial(pattern, entry.value):
+                elements.extend([entry.value, property_list(entry.properties)])
+        yield PlannerList(elements)

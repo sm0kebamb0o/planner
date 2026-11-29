@@ -1,9 +1,10 @@
+from dataclasses import dataclass
+
 from src.interpreter.values import Value
 
 
+@dataclass
 class PlannerFailure(BaseException):
     """Сигнал неуспеха в режиме возвратов"""
-    def __init__(self, message: "Value | None" = None,
-                 target: str | None = None) -> None:
-        self.message: "Value" = message  # type: ignore[assignment]
-        self.target = target
+    message: Value | None = None
+    target: str | None = None

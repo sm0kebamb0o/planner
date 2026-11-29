@@ -1,19 +1,29 @@
 from src.interpreter.control_flow import EvalStream
-from src.interpreter.errors import PlannerRuntimeError
 from src.interpreter.functions import codec
+from src.interpreter.functions.arguments import ArgumentSchema
+from src.interpreter.functions.base import EffectPolicy, InterpreterFunction
 from src.parser.ast.nodes import LListNode
 
 
-def quote(raw_args: list) -> EvalStream:
-    if len(raw_args) != 1:
-        raise PlannerRuntimeError("QUOTE: ожидается ровно один аргумент")
-    yield codec.ast_to_value(raw_args[0])
+class Quote(InterpreterFunction):
+    name = "QUOTE"
+    signature = ArgumentSchema.fsubr("form")
+    effects = EffectPolicy.CUSTOM
+
+    def execute(self, args: tuple) -> EvalStream:
+        yield codec.ast_to_value(args[0])
 
 
-def form(raw_args: list, interp):
-    yield from interp._eval_llist(LListNode(elements=raw_args))
+class Form(InterpreterFunction):
+    name = "FORM"
+    signature = ArgumentSchema.fsubr(rest="forms")
+    effects = EffectPolicy.CUSTOM
+
+    def execute(self, args: tuple) -> EvalStream:
+        interp = self.interpreter
+        yield from interp.evaluate(LListNode(elements=list(args)))
 
 
 def register(interp) -> None:
-    interp._bt_fsubrs["QUOTE"] = quote
-    interp._bt_fsubrs["FORM"]  = lambda raw: form(raw, interp)
+    interp.register(Quote(interp))
+    interp.register(Form(interp))

@@ -1,8 +1,13 @@
-from src.interpreter.control_flow import ControlRequest, EvalStream, ControlExhausted
-from src.interpreter.signals import PlannerFailure
+from contextlib import closing
+
+from src.interpreter.control_flow import ControlRequest, EvalStream, guard_effects
+from src.interpreter.env import Frame
 from src.interpreter.errors import PlannerRuntimeError
-from src.interpreter.values import NIL, PlannerList, BracketKind
-from src.parser.ast.nodes import IdentNode, LListNode
+from src.interpreter.functions.arguments import Argument, ArgumentMode, ArgumentSchema, Rest
+from src.interpreter.functions.base import EffectPolicy, InterpreterFunction
+from src.interpreter.values import BracketKind, NIL, PlannerList
+from src.parser.ast.nodes import LListNode
+
 
 _ALL = object()
 
@@ -25,71 +30,56 @@ def _parse_mode(mode_val):
     raise PlannerRuntimeError(f"FIND: неверный аргумент mode {mode_val!r}")
 
 
-def find(raw_args: list, interp) -> EvalStream:
-    if len(raw_args) < 3:
-        raise PlannerRuntimeError("FIND: нужны mode, vars, p и тело")
+class Find(InterpreterFunction):
+    name = "FIND"
+    signature = ArgumentSchema(positional=(
+        Argument("mode"), Argument("variables", ArgumentMode.RAW), Argument("result", ArgumentMode.RAW),
+    ), rest=Rest("body", ArgumentMode.RAW), early_arity=True)
+    effects = EffectPolicy.CUSTOM
 
-    mode_node  = raw_args[0]
-    vars_node  = raw_args[1]
-    p_node     = raw_args[2]
-    body_nodes = raw_args[3:]
+    def execute(self, args: tuple) -> EvalStream:
+        interp = self.interpreter
 
-    mode_val = (yield from interp.eval_first_bt(mode_node))
-    q, min_, max_ = _parse_mode(mode_val)
+        mode, variables, result, *body = args
+        q, min_, max_ = _parse_mode(mode)
+        if q == 0:
+            yield NIL
+            return
 
-    if q == 0:
-        yield NIL
-        return
+        if not isinstance(variables, LListNode):
+            raise PlannerRuntimeError("FIND: второй аргумент — список переменных")
 
-    if not isinstance(vars_node, LListNode):
-        raise PlannerRuntimeError("FIND: второй аргумент — список переменных")
+        with closing(interp.initial_bindings(variables.elements, self.name)) as initializers:
+            for item in initializers:
+                if isinstance(item, ControlRequest):
+                    yield item
+                    continue
+                names, bindings = item
+                frame = Frame(declared=set(names), bindings=dict(bindings))
+                yield from guard_effects(self._collect(frame, [*body, result], q, min_, max_), interp._trail)
 
-    declared_names = []
-    init_bindings  = {}
-    for decl in vars_node.elements:
-        if isinstance(decl, IdentNode):
-            declared_names.append(decl.name)
-        elif isinstance(decl, LListNode) and len(decl.elements) == 2:
-            name_node = decl.elements[0]
-            if not isinstance(name_node, IdentNode):
-                raise PlannerRuntimeError("FIND: неверное объявление переменной")
-            declared_names.append(name_node.name)
-            init_bindings[name_node.name] = (yield from interp.eval_first_bt(decl.elements[1]))
-
-    interp.env.push_frame(declared=declared_names, bindings=init_bindings)
-    gen = interp._eval_body_bt(body_nodes)
-    try:
-        col_elements = []
-        n = 0
+    def _collect(self, frame, forms, limit, minimum, maximum):
+        interp = self.interpreter
+        values = []
         transferred = False
-        for item in gen:
-            if isinstance(item, ControlRequest):
-                transferred = True
-                yield item
-                continue
-            p_val = (yield from interp.eval_first_bt(p_node))
-            n += 1
-            col_elements.insert(0, p_val)
-            if q is not _ALL and n >= q:
-                break
-
-        gen.close()
-
-        if transferred and n == 0:
-            raise ControlExhausted()
-
-        ok_min = (min_ is _ALL or n >= min_)
-        ok_max = (max_ is _ALL or n <= max_)
-        col = PlannerList(elements=col_elements, kind=BracketKind.ROUND)
-
-        if not (ok_min and ok_max):
-            interp._last_failure = col
-            raise PlannerFailure(message=col)
-    finally:
-        gen.close()
-        interp.env.pop_frame()
-    yield col
+        with interp.env.frame_scope(frame), closing(interp.evaluate_body(forms)) as choices:
+            for item in choices:
+                if isinstance(item, ControlRequest):
+                    transferred = True
+                    yield item
+                else:
+                    values.append(item)
+                    if limit is not _ALL and len(values) >= limit:
+                        break
+        if transferred and not values:
+            return
+        count = len(values)
+        collection = PlannerList(list(reversed(values)), kind=BracketKind.ROUND)
+        if (minimum is not _ALL and count < minimum) or (maximum is not _ALL and count > maximum):
+            interp._last_failure = collection
+            return
+        yield collection
 
 
 def register(interp) -> None:
-    interp._bt_fsubrs["FIND"] = lambda raw: find(raw, interp)
+    interp.register(Find(interp))

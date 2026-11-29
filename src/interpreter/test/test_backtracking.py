@@ -6,6 +6,8 @@ import unittest
 from src.interpreter import PlannerInterpreter, PlannerRuntimeError, PlannerFailure
 from src.interpreter.functions import codec
 from src.interpreter.control_flow import EvalStream
+from src.interpreter.functions.arguments import ArgumentSchema
+from src.interpreter.functions.base import EffectPolicy, InterpreterFunction
 from src.lexer import Lexer
 from src.parser import PlannerParser
 
@@ -54,16 +56,16 @@ class TestSpecialFormFailures(unittest.TestCase):
             with self.subTest(source=source):
                 interp = PlannerInterpreter()
                 node = PlannerParser().parse(Lexer(source).tokenize()).forms[0]
-                self.assertEqual(list(interp.eval_form_bt(node)), [])
+                self.assertEqual(list(interp.evaluate(node)), [])
                 self.assertEqual(interp._last_failure, "MESSAGE")
-                self.assertEqual(len(interp.env._frames), 0)
+                self.assertEqual(interp.env.frame_depth(), 0)
 
     def test_named_failure_is_not_consumed_by_dispatcher(self):
         source = "[AMONG [FAIL MESSAGE POINT]]"
         interp = PlannerInterpreter()
         node = PlannerParser().parse(Lexer(source).tokenize()).forms[0]
         with self.assertRaises(PlannerFailure) as failure:
-            list(interp.eval_form_bt(node))
+            list(interp.evaluate(node))
         self.assertEqual(failure.exception.target, "POINT")
         self.assertEqual(failure.exception.message, "MESSAGE")
         self.assertEqual(_eval_last(f"[FP POINT {source} 9]"), "9")
@@ -77,9 +79,9 @@ class TestSpecialFormFailures(unittest.TestCase):
             with self.subTest(body=body):
                 interp = PlannerInterpreter()
                 node = PlannerParser().parse(Lexer(f"[PROG () {body}]").tokenize()).forms[0]
-                self.assertEqual(list(interp.eval_form_bt(node)), [1, 2])
+                self.assertEqual(list(interp.evaluate(node)), [1, 2])
                 self.assertEqual(interp.env._frames, [])
-                self.assertEqual(len(interp.env._frames), 0)
+                self.assertEqual(interp.env.frame_depth(), 0)
 
     def test_runtime_errors_are_not_converted_to_failure(self):
         with self.assertRaises(PlannerRuntimeError):
@@ -107,16 +109,21 @@ class TestGeneratorOwnership(unittest.TestCase):
             with self.subTest(source=source):
                 events = []
 
-                def observe(args: list) -> EvalStream:
-                    try:
-                        for value in (1, 2, 3):
-                            events.append(value)
-                            yield value
-                    finally:
-                        events.append("CLOSED")
+                class Observe(InterpreterFunction):
+                    name = "OBSERVE"
+                    signature = ArgumentSchema.fsubr(rest="forms")
+                    effects = EffectPolicy.CUSTOM
+
+                    def execute(self, args: tuple) -> EvalStream:
+                        try:
+                            for value in (1, 2, 3):
+                                events.append(value)
+                                yield value
+                        finally:
+                            events.append("CLOSED")
 
                 interp = PlannerInterpreter()
-                interp._bt_fsubrs["OBSERVE"] = observe
+                interp.register(Observe(interp))
                 if expected is None:
                     with self.assertRaises(PlannerRuntimeError):
                         _eval_last(source, interp)
@@ -182,18 +189,18 @@ class TestComputedCallHead(unittest.TestCase):
             with self.subTest(source=source):
                 interp = PlannerInterpreter()
                 node = PlannerParser().parse(Lexer(source).tokenize()).forms[0]
-                values = list(interp.eval_form_bt(node))
+                values = list(interp.evaluate(node))
                 if source.startswith("<"):
                     values = [value.elements for value in values]
                 self.assertEqual(values, expected)
-                self.assertEqual(len(interp.env._frames), 0)
+                self.assertEqual(interp.env.frame_depth(), 0)
 
     def test_exhaustion_restores_head_and_call_bindings(self):
         interp = PlannerInterpreter()
         interp.env.push_frame(["F", "X"], {"F": "ORIGINAL", "X": 0})
         source = "[SET X [[ALT [SET F +] [SET F -]] 5 2]]"
         node = PlannerParser().parse(Lexer(source).tokenize()).forms[0]
-        gen = interp.eval_form_bt(node)
+        gen = interp.evaluate(node)
         self.assertEqual(next(gen), 7)
         self.assertEqual(interp.env.get_local("F"), "+")
         self.assertEqual(interp.env.get_local("X"), 7)
@@ -211,7 +218,7 @@ class TestComputedCallHead(unittest.TestCase):
         interp.env.push_frame(["F", "X"], {"F": "ORIGINAL", "X": 0})
         source = "[SET X [[ALT [SET F +] [SET F -]] 5 2]]"
         node = PlannerParser().parse(Lexer(source).tokenize()).forms[0]
-        gen = interp.eval_form_bt(node)
+        gen = interp.evaluate(node)
         self.assertEqual(next(gen), 7)
         gen.close()
         self.assertEqual(interp.env.get_local("F"), "+")
@@ -223,9 +230,9 @@ class TestComputedCallHead(unittest.TestCase):
         interp.env.push_frame(["F"], {"F": "ORIGINAL"})
         source = "[[ALT [PSET F +] [PSET F -]] 5 2]"
         node = PlannerParser().parse(Lexer(source).tokenize()).forms[0]
-        self.assertEqual(list(interp.eval_form_bt(node)), [7, 3])
+        self.assertEqual(list(interp.evaluate(node)), [7, 3])
         self.assertEqual(interp.env.get_local("F"), "-")
-        self.assertEqual(len(interp.env._frames), 1)
+        self.assertEqual(interp.env.frame_depth(), 1)
 
 
 class TestSpecialFormStreams(unittest.TestCase):
@@ -246,8 +253,8 @@ class TestSpecialFormStreams(unittest.TestCase):
                 interp = PlannerInterpreter()
                 node = PlannerParser().parse(Lexer(source).tokenize()).forms[0]
                 self.assertEqual([codec.repr_value(value, interp._float_digits)
-                                  for value in interp.eval_form_bt(node)], expected)
-                self.assertEqual(len(interp.env._frames), 0)
+                                  for value in interp.evaluate(node)], expected)
+                self.assertEqual(interp.env.frame_depth(), 0)
 
     def test_invalid_quote_and_define_raise_runtime_errors(self):
         for source in ("[QUOTE]", "[QUOTE A B]", "[DEFINE]", "[DEFINE F (WRONG () 1)]"):
@@ -255,7 +262,7 @@ class TestSpecialFormStreams(unittest.TestCase):
                 interp = PlannerInterpreter()
                 node = PlannerParser().parse(Lexer(source).tokenize()).forms[0]
                 with self.assertRaises(PlannerRuntimeError):
-                    list(interp.eval_form_bt(node))
+                    list(interp.evaluate(node))
                 self.assertEqual(interp._functions, {})
 
 
@@ -280,20 +287,24 @@ class TestNestedAlternatives(unittest.TestCase):
                 program = PlannerParser().parse(Lexer(source).tokenize())
                 for definition in program.forms[:-1]:
                     interp.eval_form(definition)
-                gen = interp.eval_form_bt(program.forms[-1])
+                gen = interp.evaluate(program.forms[-1])
                 try:
                     self.assertEqual([codec.repr_value(value, interp._float_digits)
                                       for value in gen], expected)
                     self.assertIsNone(gen.gi_frame)
-                    self.assertEqual(len(interp.env._frames), 0)
+                    self.assertEqual(interp.env.frame_depth(), 0)
                 finally:
                     gen.close()
 
-    def test_gate_explicitly_accepts_first_success(self):
+    def test_gate_yields_all_body_results_then_nil(self):
         interp = PlannerInterpreter()
-        node = PlannerParser().parse(Lexer("[GATE [AMONG (1 2)]]").tokenize()).forms[0]
-        self.assertEqual(list(interp.eval_form_bt(node)), [1])
-        self.assertEqual(len(interp.env._frames), 0)
+        for source in ("[GATE [AMONG (1 2)]]", "[ALT [DO [AMONG (1 2)]] ()]"):
+            with self.subTest(source=source):
+                node = PlannerParser().parse(Lexer(source).tokenize()).forms[0]
+                values = [codec.repr_value(value, interp._float_digits)
+                          for value in interp.evaluate(node)]
+                self.assertEqual(values, ["1", "2", "()"])
+        self.assertEqual(interp.env.frame_depth(), 0)
 
     def test_nested_stream_lifetime_and_effects(self):
         expressions = (
@@ -312,7 +323,7 @@ class TestNestedAlternatives(unittest.TestCase):
                         "[DEFINE MYIDENTITY (LAMBDA (ARG) .ARG)]").tokenize()).forms[0]
                     interp.eval_form(definition)
                     node = PlannerParser().parse(Lexer(source).tokenize()).forms[0]
-                    gen = interp.eval_form_bt(node)
+                    gen = interp.evaluate(node)
                     try:
                         next(gen)
                         # При построении списка оба SET выполняются до выбора элемента через AMONG.
@@ -329,7 +340,7 @@ class TestNestedAlternatives(unittest.TestCase):
                                 next(gen)
                             self.assertEqual(interp.env.get_local("X"), 0)
                         self.assertEqual(interp.env.get_local("P"), 9)
-                        self.assertEqual(len(interp.env._frames), 1)
+                        self.assertEqual(interp.env.frame_depth(), 1)
                         self.assertIsNone(gen.gi_frame)
                     finally:
                         gen.close()
@@ -409,9 +420,6 @@ class TestGO(unittest.TestCase):
         """
         self.assertEqual(_eval_last(source), "B")
 
-    # Известный дефект: GoSignal закрывает генераторы внутри DO
-    # до того, как внешний PROG сможет сохранить их продолжения.
-    @unittest.expectedFailure
     def test_go_from_do_preserves_choices_after_failure(self):
         """После перехода наружу отказ для A должен возобновить AMONG с B."""
         source = """
@@ -426,8 +434,6 @@ class TestGO(unittest.TestCase):
         """
         self.assertEqual(_eval_last(source), "B")
 
-    # Известный дефект: GoSignal завершает цепочку _eval_body_bt внутри GATE.
-    @unittest.expectedFailure
     def test_go_to_outer_prog_preserves_gate_choices_after_failure(self):
         """Переход из GATE не должен уничтожать созданную внутри развилку."""
         source = """
@@ -442,8 +448,6 @@ class TestGO(unittest.TestCase):
         """
         self.assertEqual(_eval_last(source), "B")
 
-    # Известный дефект: выход из DO через GO теряет второе решение.
-    @unittest.expectedFailure
     def test_go_from_do_preserves_all_choices(self):
         """FIND должен собрать обе альтернативы, созданные до выхода из DO."""
         source = """
@@ -479,10 +483,10 @@ class TestProgContinuations(unittest.TestCase):
                         {result_form}] .X]
                     """
                     node = PlannerParser().parse(Lexer(source).tokenize()).forms[0]
-                    gen = interp.eval_form_bt(node)
+                    gen = interp.evaluate(node)
                     try:
                         self.assertEqual(next(gen), 105)
-                        self.assertEqual(len(interp.env._frames), 1)
+                        self.assertEqual(interp.env.frame_depth(), 1)
                         self.assertIs(interp.env._frames[0], frame)
                         self.assertEqual(interp.env.get_local("X"), 100)
                         if accept:
@@ -493,7 +497,7 @@ class TestProgContinuations(unittest.TestCase):
                             with self.assertRaises(StopIteration):
                                 next(gen)
                             self.assertEqual(interp.env.get_local("P"), 6)
-                        self.assertEqual(len(interp.env._frames), 1)
+                        self.assertEqual(interp.env.frame_depth(), 1)
                         self.assertIs(interp.env._frames[0], frame)
                         self.assertEqual(interp.env.get_local("X"), 100)
                         self.assertIsNone(gen.gi_frame)
@@ -514,7 +518,7 @@ class TestProgContinuations(unittest.TestCase):
         """
         interp = PlannerInterpreter()
         node = PlannerParser().parse(Lexer(source).tokenize()).forms[0]
-        gen = interp.eval_form_bt(node)
+        gen = interp.evaluate(node)
         try:
             for expected in (11, 21, 12, 22):
                 self.assertEqual(next(gen), expected)
@@ -529,7 +533,7 @@ class TestProgContinuations(unittest.TestCase):
         source = "[PROG (X) [SET X [AMONG (1 2)]] [UNFALSE [EQ .X 2]] .X]"
         interp = PlannerInterpreter()
         node = PlannerParser().parse(Lexer(source).tokenize()).forms[0]
-        gen = interp.eval_form_bt(node)
+        gen = interp.evaluate(node)
         try:
             self.assertEqual(next(gen), 2)
         finally:
@@ -541,9 +545,9 @@ class TestProgContinuations(unittest.TestCase):
         interp = PlannerInterpreter()
         source = "[PROG () [RETURN [AMONG (10 20)]] [UNKNOWN]]"
         node = PlannerParser().parse(Lexer(source).tokenize()).forms[0]
-        self.assertEqual(list(interp.eval_form_bt(node)), [10, 20])
+        self.assertEqual(list(interp.evaluate(node)), [10, 20])
         self.assertEqual(interp.env._frames, [])
-        self.assertEqual(len(interp.env._frames), 0)
+        self.assertEqual(interp.env.frame_depth(), 0)
 
     def test_close_accepts_effects_and_exhaustion_undoes_them(self):
         for accept in (True, False):
@@ -559,7 +563,7 @@ class TestProgContinuations(unittest.TestCase):
                     OUT .X]
                 """
                 node = PlannerParser().parse(Lexer(source).tokenize()).forms[0]
-                gen = interp.eval_form_bt(node)
+                gen = interp.evaluate(node)
                 try:
                     self.assertEqual(next(gen), 1)
                     if accept:
@@ -572,7 +576,7 @@ class TestProgContinuations(unittest.TestCase):
                             next(gen)
                         self.assertEqual(interp.env.get_local("X"), 0)
                         self.assertEqual(interp.env.get_local("P"), 2)
-                    self.assertEqual(len(interp.env._frames), 1)
+                    self.assertEqual(interp.env.frame_depth(), 1)
                     self.assertIs(interp.env._frames[0], frame)
                     self.assertIsNone(gen.gi_frame)
                 finally:
@@ -583,9 +587,9 @@ class TestProgContinuations(unittest.TestCase):
         source = "[PROG (X) [SET X [AMONG (1 2)]] [DO [GO OUT]] OUT [UNKNOWN]]"
         node = PlannerParser().parse(Lexer(source).tokenize()).forms[0]
         with self.assertRaises(PlannerRuntimeError):
-            list(interp.eval_form_bt(node))
+            list(interp.evaluate(node))
         self.assertEqual(interp.env._frames, [])
-        self.assertEqual(len(interp.env._frames), 0)
+        self.assertEqual(interp.env.frame_depth(), 0)
 
 
 class TestPermanent(unittest.TestCase):

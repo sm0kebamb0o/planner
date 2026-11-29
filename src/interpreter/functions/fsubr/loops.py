@@ -1,105 +1,127 @@
-from src.interpreter.values import NIL, _is_true, Value
-from src.interpreter.control_flow import ControlRequest, EvalStream
+from contextlib import closing
+
+from src.interpreter.control_flow import ControlRequest, EvalStream, eval_in_frame
+from src.interpreter.env import Frame
 from src.interpreter.errors import PlannerRuntimeError
+from src.interpreter.functions.arguments import ArgumentSchema
+from src.interpreter.functions.base import EffectPolicy, InterpreterFunction
+from src.interpreter.values import NIL, PlannerList, _is_true
 from src.parser.ast.nodes import IdentNode
 
 
-def do_(raw_args: list, interp):
-    yield from interp._eval_prog_bt([], {}, {}, raw_args)
+class Do(InterpreterFunction):
+    name = "DO"
+    signature = ArgumentSchema.fsubr(rest="body")
+    effects = EffectPolicy.CUSTOM
+
+    def execute(self, args: tuple) -> EvalStream:
+        interp = self.interpreter
+        yield from interp.evaluate_prog([], {}, {}, args)
 
 
-def loop(raw_args: list, interp) -> EvalStream:
-    if len(raw_args) < 2:
-        raise PlannerRuntimeError("LOOP: нужны x, l и тело")
-    param_node = raw_args[0]
-    if not isinstance(param_node, IdentNode):
-        raise PlannerRuntimeError("LOOP: первый аргумент должен быть именем переменной")
-    param_name = param_node.name
-    body_nodes = raw_args[2:]
-    lst = (yield from interp.eval_first_bt(raw_args[1]))
-    if not hasattr(lst, 'elements'):
-        raise PlannerRuntimeError("LOOP: второй аргумент должен быть списком")
-    if not lst.elements:
+class Loop(InterpreterFunction):
+    name = "LOOP"
+    signature = ArgumentSchema.fsubr("variable", "list", rest="body")
+
+    def execute(self, args: tuple) -> EvalStream:
+        interp = self.interpreter
+        param_node = args[0]
+        if not isinstance(param_node, IdentNode):
+            raise PlannerRuntimeError("LOOP: первый аргумент должен быть именем переменной")
+        param_name = param_node.name
+        body_nodes = args[2:]
+        with closing(interp.evaluate(args[1])) as choices:
+            for items in choices:
+                if isinstance(items, ControlRequest):
+                    yield items
+                elif isinstance(items, PlannerList):
+                    yield from _loop_values(interp, param_name, items.elements, body_nodes)
+                else:
+                    raise PlannerRuntimeError("LOOP: второй аргумент должен быть списком")
+
+
+def _loop_values(interp, name, values, body):
+    if not values:
         yield NIL
         return
-    interp.env.push_frame([param_name], {})
-    try:
-        last_val: Value = NIL
-        for elem in lst.elements:
-            interp.env.set_local(param_name, elem)
-            for body_expr in body_nodes:
-                last_val = (yield from interp.eval_first_bt(body_expr))
-    finally:
-        interp.env.pop_frame()
-    yield last_val
+
+    def iterate(index):
+        mark = interp._trail.mark()
+        interp._record_undo_local(name)
+        interp.env.set_local(name, values[index])
+        with closing(interp.evaluate_body(body)) as choices:
+            for item in choices:
+                if isinstance(item, ControlRequest) or index + 1 == len(values):
+                    yield item
+                else:
+                    yield from iterate(index + 1)
+        interp._trail.undo_to(mark)
+
+    frame = Frame(declared={name})
+    yield from eval_in_frame(interp.env, frame, lambda _: iterate(0))
 
 
-def _for_bt_chain(body_nodes, param_name, i, n, interp):
-    interp.env.set_local(param_name, i)
-    gen = interp._eval_body_bt(body_nodes)
-    try:
-        for body_val in gen:
-            if isinstance(body_val, ControlRequest):
-                yield body_val
-                continue
-            if i == n:
-                yield body_val
-            else:
-                yield from _for_bt_chain(body_nodes, param_name, i + 1, n, interp)
-            interp.env.set_local(param_name, i)
-    finally:
-        gen.close()
+class For(InterpreterFunction):
+    name = "FOR"
+    signature = ArgumentSchema.fsubr("variable", "limit", rest="body")
+
+    def execute(self, args: tuple) -> EvalStream:
+        interp = self.interpreter
+        param, limit, *body = args
+        if not isinstance(param, IdentNode):
+            raise PlannerRuntimeError("FOR: первый аргумент должен быть именем переменной")
+        with closing(interp.evaluate(limit)) as choices:
+            for value in choices:
+                if isinstance(value, ControlRequest):
+                    yield value
+                elif isinstance(value, (int, float)):
+                    yield from _loop_values(interp, param.name, range(1, round(value) + 1), body)
+                else:
+                    raise PlannerRuntimeError("FOR: второй аргумент должен быть числом")
 
 
-def for_(raw_args: list, interp):
-    if len(raw_args) < 2:
-        raise PlannerRuntimeError("FOR: нужны x, n и тело")
-    param_node = raw_args[0]
-    if not isinstance(param_node, IdentNode):
-        raise PlannerRuntimeError("FOR: первый аргумент должен быть именем переменной")
-    param_name = param_node.name
-    body_nodes = raw_args[2:]
-    n_val = (yield from interp.eval_first_bt(raw_args[1]))
-    if not isinstance(n_val, (int, float)):
-        raise PlannerRuntimeError("FOR: второй аргумент должен быть числом")
-    n = int(round(n_val))
-    if n < 1:
-        yield NIL
-        return
-    interp.env.push_frame([param_name], {})
-    try:
-        yield from _for_bt_chain(body_nodes, param_name, 1, n, interp)
-    finally:
-        interp.env.pop_frame()
+class While(InterpreterFunction):
+    name = "WHILE"
+    signature = ArgumentSchema.fsubr("condition", rest="body")
+    effects = EffectPolicy.CUSTOM
+
+    def execute(self, args: tuple) -> EvalStream:
+        interp = self.interpreter
+        with closing(interp.evaluate(args[0])) as conditions:
+            for condition in conditions:
+                if isinstance(condition, ControlRequest):
+                    yield condition
+                elif not _is_true(condition):
+                    yield NIL
+                else:
+                    with closing(interp.evaluate_body(args[1:])) as body:
+                        for item in body:
+                            if isinstance(item, ControlRequest):
+                                yield item
+                            else:
+                                yield from self.execute(args)
 
 
-def while_(raw_args: list, interp) -> EvalStream:
-    if not raw_args:
-        raise PlannerRuntimeError("WHILE: нужны условие и тело")
-    pred_node  = raw_args[0]
-    body_nodes = raw_args[1:]
-    while _is_true((yield from interp.eval_first_bt(pred_node))):
-        for body_expr in body_nodes:
-            (yield from interp.eval_first_bt(body_expr))
-    yield NIL
+class Until(InterpreterFunction):
+    name = "UNTIL"
+    signature = ArgumentSchema.fsubr("first", rest="forms")
+    effects = EffectPolicy.CUSTOM
 
-
-def until(raw_args: list, interp) -> EvalStream:
-    if not raw_args:
-        raise PlannerRuntimeError("UNTIL: нужны тело и условие")
-    body_nodes = raw_args[:-1]
-    pred_node  = raw_args[-1]
-    while True:
-        for body_expr in body_nodes:
-            (yield from interp.eval_first_bt(body_expr))
-        if _is_true((yield from interp.eval_first_bt(pred_node))):
-            break
-    yield NIL
+    def execute(self, args: tuple) -> EvalStream:
+        interp = self.interpreter
+        with closing(interp.evaluate_body(args)) as conditions:
+            for condition in conditions:
+                if isinstance(condition, ControlRequest):
+                    yield condition
+                elif _is_true(condition):
+                    yield NIL
+                else:
+                    yield from self.execute(args)
 
 
 def register(interp) -> None:
-    interp._bt_fsubrs["DO"] = lambda raw: do_(raw, interp)
-    interp._bt_fsubrs["LOOP"]  = lambda raw: loop(raw, interp)
-    interp._bt_fsubrs["FOR"]   = lambda raw: for_(raw, interp)
-    interp._bt_fsubrs["WHILE"] = lambda raw: while_(raw, interp)
-    interp._bt_fsubrs["UNTIL"] = lambda raw: until(raw, interp)
+    interp.register(Do(interp))
+    interp.register(Loop(interp))
+    interp.register(For(interp))
+    interp.register(While(interp))
+    interp.register(Until(interp))

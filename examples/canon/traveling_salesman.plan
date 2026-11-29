@@ -1,0 +1,36 @@
+# 2.5.1. Задача о коммивояжёре
+# На карте семь городов. Пары в списке ROADS задают прямые двусторонние
+# дороги между ними. Коммивояжёр выезжает из A и должен посетить каждый
+# из остальных шести городов ровно один раз, затем вернуться по дороге в A.
+# Подходит любой такой тур. Результат — список городов в порядке поездки,
+# с A в начале и в конце.
+
+[DEFINE ADD_WAYS (LAMBDA (RLIST)
+    [PROG (R X Y)
+        [COND ([FIN R RLIST] ())
+              ([IS (*X *Y) .R] (.R (.Y .X) <ADD_WAYS .RLIST>))]])]
+
+[CSET ROADS [ADD_WAYS ((A B) (A D) (A E) (A G) (B D) (B C) (C D)
+                       (C H) (D E) (D H) (E G) (H G) (E H))]]
+
+[DEFINE OPENING (LAMBDA (STATE)
+    [PROG ((ROADS :ROADS) (TOWN [ELEM -1 .STATE]) Z TAIL (DLIST ()))
+        OPC [COND ([NOT [IS (<> (.TOWN *Z) !*TAIL) .ROADS]] [RETURN .DLIST])]
+        [COND ([OR [AND [EQ .Z A] [EQ [LENGTH .STATE] 7]]
+                   [NOT [MEMB .Z .STATE]]]
+               [SET DLIST ((!.STATE .Z) !.DLIST)])]
+        [SET ROADS .TAIL]
+        [GO OPC]])]
+
+[DEFINE IS_GOAL (LAMBDA (STATE) [IS (<> A) .STATE])]
+
+# Состояние уже хранит весь маршрут. OPENING допускает повтор A
+# только для замыкания тура, поэтому цель проверяется после шага.
+[DEFINE FIND_TOUR (LAMBDA (STATE)
+    [PROG ()
+        DS [SET STATE [AMONG [OPENING .STATE]]]
+        [COND ([IS_GOAL .STATE] [RETURN .STATE])
+              (T [GO DS])]])]
+
+# Первый тур в порядке перебора дорог из главы — (A G H E D C B A).
+[FIND_TOUR (A)]

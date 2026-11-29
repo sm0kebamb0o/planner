@@ -1,29 +1,61 @@
-from src.interpreter.values import NIL, _is_true
+from contextlib import closing
+
+from src.interpreter.control_flow import ControlExhausted, ControlRequest, EvalStream, guard_effects
+from src.interpreter.functions.arguments import ArgumentSchema
+from src.interpreter.functions.base import EffectPolicy, InterpreterFunction
 from src.interpreter.signals import PlannerFailure
-from src.interpreter.control_flow import ControlExhausted
+from src.interpreter.values import NIL, _is_true
 
 
-def gate(raw_args: list, interp):
-    if not raw_args:
+class Gate(InterpreterFunction):
+    name = "GATE"
+    signature = ArgumentSchema.fsubr(rest="body")
+    effects = EffectPolicy.CUSTOM
+
+    def execute(self, args: tuple) -> EvalStream:
+        interp = self.interpreter
+        if not args:
+            yield NIL
+            return
+        transferred = False
+        succeeded = False
+        try:
+            with closing(guard_effects(interp.evaluate_body(args), interp._trail)) as results:
+                for item in results:
+                    if isinstance(item, ControlRequest):
+                        transferred = True
+                        yield item
+                    else:
+                        succeeded = True
+                        mark = interp._trail.mark()
+                        yield item
+                        interp._trail.undo_to(mark)
+        except PlannerFailure as f:
+            if isinstance(f, ControlExhausted) or f.target is not None:
+                raise
+            interp._last_failure = f.message if f.message is not None else NIL
+        if transferred and not succeeded:
+            raise ControlExhausted()
+        mark = interp._trail.mark()
         yield NIL
-        return
-    try:
-        val = yield from interp._first_value_bt(interp._eval_body_bt(raw_args))
-    except PlannerFailure as f:
-        if isinstance(f, ControlExhausted) or f.target is not None:
-            raise
-        interp._last_failure = f.message if f.message is not None else NIL
-        val = NIL
-    yield val
+        interp._trail.undo_to(mark)
 
 
-def unfalse(raw_args: list, interp):
-    val = yield from interp._first_value_bt(interp._eval_body_bt(raw_args))
-    if not _is_true(val):
-        raise PlannerFailure()
-    yield val
+class Unfalse(InterpreterFunction):
+    name = "UNFALSE"
+    signature = ArgumentSchema.fsubr(rest="body")
+    effects = EffectPolicy.CUSTOM
+
+    def execute(self, args: tuple) -> EvalStream:
+        interp = self.interpreter
+        with closing(interp.evaluate_body(args)) as choices:
+            for item in choices:
+                if isinstance(item, ControlRequest) or _is_true(item):
+                    yield item
+                else:
+                    interp._last_failure = NIL
 
 
 def register(interp) -> None:
-    interp._bt_fsubrs["GATE"]    = lambda raw: gate(raw, interp)
-    interp._bt_fsubrs["UNFALSE"] = lambda raw: unfalse(raw, interp)
+    interp.register(Gate(interp))
+    interp.register(Unfalse(interp))

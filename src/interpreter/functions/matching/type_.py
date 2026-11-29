@@ -1,32 +1,42 @@
-from __future__ import annotations
-
+from src.interpreter.functions.arguments import ArgumentSchema
+from src.interpreter.functions.base import InterpreterMatcher, MatchStream
 from src.interpreter.values import BracketKind, PlannerList, ScaleValue
-from src.interpreter.functions.matching.core import match_bt
 
 
-def register(matchers: dict, interp) -> None:
-    def _type(name: str, predicate, match_length: bool = False):
-        def matcher(args, expr):
-            if not predicate(expr):
-                return False
-            if match_length and args:
-                return (yield from match_bt(args[0], len(expr.elements), interp))
-            return True
+class TypeMatcher(InterpreterMatcher):
+    signature = ArgumentSchema.fsubr(rest="patterns")
 
-        matchers[name] = matcher
+    def __init__(self, interpreter, name, predicate, match_length, aliases):
+        super().__init__(interpreter)
+        self.name = name
+        self.aliases = aliases
+        self.predicate = predicate
+        self.match_length = match_length
 
-    _type("ID",     lambda e: isinstance(e, str))
-    _type("NUM",    lambda e: isinstance(e, (int, float)))
-    _type("INT",    lambda e: isinstance(e, int))
-    _type("REAL",   lambda e: isinstance(e, float))
-    _type("SCALE",  lambda e: isinstance(e, ScaleValue))
-    _type("ATOM",   lambda e: not isinstance(e, PlannerList))
-    _type("ATOMIC", lambda e: not isinstance(e, PlannerList))
+    def match(self, subject, raw_args) -> MatchStream:
+        if not self.predicate(subject):
+            yield False
+        elif self.match_length and raw_args:
+            yield from self.interpreter.match_results(raw_args[0], len(subject.elements))
+        else:
+            yield True
 
-    _type("LIST",  lambda e: isinstance(e, PlannerList) and e.kind == BracketKind.ROUND, True)
-    _type("LISTP", lambda e: isinstance(e, PlannerList) and e.kind == BracketKind.SQUARE, True)
-    _type("LISTS", lambda e: isinstance(e, PlannerList) and e.kind == BracketKind.ANGLE, True)
-    _type("LISTR", lambda e: isinstance(e, PlannerList), True)
+
+def register(interp) -> None:
+    def add(name, predicate, match_length=False, aliases=()):
+        interp.register(TypeMatcher(interp, name, predicate, match_length, aliases))
+
+    add("ID",     lambda e: isinstance(e, str))
+    add("NUM",    lambda e: isinstance(e, (int, float)))
+    add("INT",    lambda e: isinstance(e, int))
+    add("REAL",   lambda e: isinstance(e, float))
+    add("SCALE",  lambda e: isinstance(e, ScaleValue))
+    add("ATOM",   lambda e: not isinstance(e, PlannerList), aliases=("ATOMIC",))
+
+    add("LIST",  lambda e: isinstance(e, PlannerList) and e.kind == BracketKind.ROUND, True)
+    add("LISTP", lambda e: isinstance(e, PlannerList) and e.kind == BracketKind.SQUARE, True)
+    add("LISTS", lambda e: isinstance(e, PlannerList) and e.kind == BracketKind.ANGLE, True)
+    add("LISTR", lambda e: isinstance(e, PlannerList), True)
 
     def _var_ref_check(prefix: str):
         def check(expr) -> bool:
@@ -40,19 +50,19 @@ def register(matchers: dict, interp) -> None:
             )
         return check
 
-    _vdot  = _var_ref_check(".")
+    _vdot = _var_ref_check(".")
     _vstar = _var_ref_check("*")
-    _vcol  = _var_ref_check(":")
+    _vcol = _var_ref_check(":")
     _vsdot = _var_ref_check("!.")
     _vsstr = _var_ref_check("!*")
     _vscol = _var_ref_check("!:")
 
-    _type("VAR.",  _vdot)
-    _type("VAR*",  _vstar)
-    _type("VAR:",  _vcol)
-    _type("VAR!.", _vsdot)
-    _type("VAR!*", _vsstr)
-    _type("VAR!:", _vscol)
-    _type("VARP",  lambda e: _vdot(e) or _vstar(e) or _vcol(e))
-    _type("VARS",  lambda e: _vsdot(e) or _vsstr(e) or _vscol(e))
-    _type("VAR",   lambda e: _vdot(e) or _vstar(e) or _vcol(e) or _vsdot(e) or _vsstr(e) or _vscol(e))
+    add("VAR.",  _vdot)
+    add("VAR*",  _vstar)
+    add("VAR:",  _vcol)
+    add("VAR!.", _vsdot)
+    add("VAR!*", _vsstr)
+    add("VAR!:", _vscol)
+    add("VARP",  lambda e: _vdot(e) or _vstar(e) or _vcol(e))
+    add("VARS",  lambda e: _vsdot(e) or _vsstr(e) or _vscol(e))
+    add("VAR",   lambda e: _vdot(e) or _vstar(e) or _vcol(e) or _vsdot(e) or _vsstr(e) or _vscol(e))

@@ -209,7 +209,7 @@ class Lexer:
     # Внутренние методы
     # ------------------------------------------------------------------
 
-    def _token_stream(self) -> Generator[Token, None, None]:
+    def _token_stream(self) -> Generator[Token]:
         src = self._src
         n = len(src)
         pos = 0
