@@ -1,21 +1,23 @@
-import io
 import os
 import queue
 import re
+import subprocess
 import sys
 import threading
 import tkinter as tk
-from tkinter import filedialog, font, messagebox
-
-from src.lexer import Lexer, LexerError
-from src.parser.parser import PlannerParser, ParseError
-from src.interpreter import PlannerInterpreter, PlannerRuntimeError
+from pathlib import Path
+from tkinter import filedialog, font, messagebox, ttk
 
 
 THEME = {
     "bg":          "#1e1e2e",
     "bg_panel":    "#181825",
     "bg_toolbar":  "#313244",
+    "bg_button":   "#242437",
+    "bg_hover":    "#38394e",
+    "bg_stop":     "#682d42",
+    "bg_stop_hover": "#81374e",
+    "bg_stop_pressed": "#502235",
     "fg":          "#cdd6f4",
     "fg_dim":      "#6c7086",
     "accent":      "#89b4fa",
@@ -76,7 +78,10 @@ class PlannerIDE(tk.Tk):
 
         self._current_file: str | None = None
         self._highlight_job: str | None = None
-        self._result_queue: queue.Queue = queue.Queue()
+        self._process: subprocess.Popen[str] | None = None
+        self._result_queue: queue.Queue[tuple[str, str]] = queue.Queue()
+        self._poll_job: str | None = None
+        self._stop_requested = False
 
         self._setup_fonts()
         self._build_menu()
@@ -85,6 +90,7 @@ class PlannerIDE(tk.Tk):
         self._build_statusbar()
         self._apply_highlight_tags()
 
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
         self.bind_all(RUN_KEY, lambda e: self.run_program())
 
     def _setup_fonts(self) -> None:
@@ -132,29 +138,47 @@ class PlannerIDE(tk.Tk):
         bar = tk.Frame(self, bg=THEME["bg_toolbar"], pady=4)
         bar.pack(side="top", fill="x")
 
-        btn_cfg = dict(
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure(
+            "Toolbar.TButton",
             font=self._ui_font,
-            bg=THEME["bg_toolbar"],
-            fg=THEME["fg"],
-            activebackground=THEME["selection"],
-            activeforeground=THEME["fg"],
+            background=THEME["bg_button"],
+            foreground=THEME["fg"],
+            borderwidth=0,
             relief="flat",
-            padx=10,
-            pady=2,
-            cursor="hand2",
-            bd=0,
+            padding=(10, 2),
+        )
+        style.map(
+            "Toolbar.TButton",
+            background=[("pressed", THEME["bg_panel"]), ("active", THEME["bg_hover"])],
+        )
+        style.configure("Run.Toolbar.TButton", foreground=THEME["green"])
+        style.configure("Stop.Toolbar.TButton", background=THEME["bg_stop"])
+        style.map(
+            "Stop.Toolbar.TButton",
+            background=[("disabled", THEME["bg_button"]),
+                        ("pressed", THEME["bg_stop_pressed"]),
+                        ("active", THEME["bg_stop_hover"])],
         )
 
-        tk.Button(bar, text="Открыть", command=self.open_file, **btn_cfg).pack(side="left", padx=(6, 2))
-        tk.Button(bar, text="Сохранить", command=self.save_file, **btn_cfg).pack(side="left", padx=2)
-        run_cfg = {**btn_cfg, "fg": THEME["green"]}
-        tk.Button(bar, text=f"▶  Выполнить  [{RUN_KEY_LABEL}]",
-                  command=self.run_program,
-                  **run_cfg).pack(side="left", padx=(10, 2))
-        dim_cfg = {**btn_cfg, "fg": THEME["fg_dim"]}
-        tk.Button(bar, text="Очистить вывод", command=self.clear_output,
-                  **dim_cfg).pack(side="left", padx=2)
-        tk.Button(bar, text="Выход", command=self.destroy, **dim_cfg).pack(side="left", padx=2)
+        buttons = (
+            ("Открыть", self.open_file, "Toolbar.TButton", (6, 2)),
+            ("Сохранить", self.save_file, "Toolbar.TButton", 2),
+            ("Сохранить как…", self.save_file_as, "Toolbar.TButton", 2),
+            (f"▶  Выполнить  [{RUN_KEY_LABEL}]", self.run_program, "Run.Toolbar.TButton", (10, 2)),
+        )
+        for label, command, button_style, padx in buttons:
+            ttk.Button(bar, text=label, command=command, style=button_style,
+                       cursor="hand2").pack(side="left", padx=padx)
+        self._stop_button = ttk.Button(bar, text="Стоп", command=self.stop_program,
+                                       style="Stop.Toolbar.TButton", cursor="hand2",
+                                       state="disabled")
+        self._stop_button.pack(side="left", padx=2)
+        ttk.Button(bar, text="Очистить вывод", command=self.clear_output,
+                   style="Toolbar.TButton", cursor="hand2").pack(side="left", padx=2)
+        ttk.Button(bar, text="Выход", command=self.destroy,
+                   style="Toolbar.TButton", cursor="hand2").pack(side="left", padx=2)
 
     def _build_panes(self) -> None:
         paned = tk.PanedWindow(self, orient="horizontal",
@@ -242,14 +266,15 @@ class PlannerIDE(tk.Tk):
         bar = tk.Frame(self, bg=THEME["bg_toolbar"], pady=3)
         bar.pack(side="bottom", fill="x")
         self._status_var = tk.StringVar(value="Готово")
-        tk.Label(
+        self._status_label = tk.Label(
             bar,
             textvariable=self._status_var,
             font=font.Font(family="Helvetica", size=11),
             bg=THEME["bg_toolbar"],
             fg=THEME["fg_dim"],
             anchor="w",
-        ).pack(side="left", padx=8)
+        )
+        self._status_label.pack(side="left", padx=8)
 
     def _apply_highlight_tags(self) -> None:
         ed = self.editor
@@ -283,52 +308,59 @@ class PlannerIDE(tk.Tk):
                 ed.tag_add(tag, start, end_)
 
     def run_program(self) -> None:
+        if self._process is not None:
+            return
         source = self.editor.get("1.0", "end-1c").strip()
         if not source:
             self._set_status("Редактор пуст — нечего выполнять.")
             return
 
         self.clear_output()
-        self._set_status("Выполняется...")
-        self.update_idletasks()
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-X", "utf8", "-u", "-m", "src.gui._worker"],
+                cwd=Path(__file__).resolve().parents[2],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                encoding="utf-8", errors="replace",
+            )
+        except OSError as exc:
+            self._show_result("", f"Не удалось запустить программу: {exc}")
+            return
 
+        self._process = process
+        self._stop_requested = False
+        self._set_status("Выполняется...")
+        self._stop_button.state(["!disabled"])
         threading.Thread(
-            target=self._interpret_worker,
-            args=(source,),
+            target=_collect_result,
+            args=(process, source, self._result_queue),
             daemon=True,
         ).start()
-        self.after(50, self._poll_result)
+        self._poll_job = self.after(50, self._poll_result)
 
-    def _interpret_worker(self, source: str) -> None:
-        buf = io.StringIO()
-        old_stdout = sys.stdout
-        sys.stdout = buf
-        error_msg: str | None = None
-        try:
-            token_groups = Lexer(source).tokenize()
-            parser = PlannerParser()
-            program = parser.parse(token_groups)
-            interpreter = PlannerInterpreter()
-            interpreter.run(program)
-        except LexerError as e:
-            error_msg = f"Лексическая ошибка: {e}"
-        except ParseError as e:
-            error_msg = f"Синтаксическая ошибка: {e}"
-        except PlannerRuntimeError as e:
-            error_msg = f"Ошибка выполнения: {e}"
-        except Exception as e:
-            error_msg = f"Внутренняя ошибка: {type(e).__name__}: {e}"
-        finally:
-            sys.stdout = old_stdout
-        self._result_queue.put((buf.getvalue(), error_msg))
+    def stop_program(self) -> None:
+        process = self._process
+        if process is not None and process.poll() is None:
+            process.kill()
+            self._stop_requested = True
+            self._stop_button.state(["disabled"])
+            self._set_status("Остановка...")
 
     def _poll_result(self) -> None:
         try:
             raw_output, error_msg = self._result_queue.get_nowait()
         except queue.Empty:
-            self.after(50, self._poll_result)
+            self._poll_job = self.after(50, self._poll_result)
             return
 
+        self._process = None
+        self._poll_job = None
+        self._stop_button.state(["disabled"])
+        if self._stop_requested:
+            error_msg = "Выполнение остановлено пользователем."
+        self._show_result(raw_output, error_msg)
+
+    def _show_result(self, raw_output: str, error_msg: str) -> None:
         out = self.output
         out.configure(state="normal")
 
@@ -380,8 +412,8 @@ class PlannerIDE(tk.Tk):
     def save_file_as(self) -> None:
         path = filedialog.asksaveasfilename(
             title="Сохранить программу Плэннер",
-            defaultextension=".pl",
-            filetypes=[("Planner files", "*.pl"), ("All files", "*.*")],
+            defaultextension=".plan",
+            filetypes=[("Planner files", "*.plan")],
         )
         if path:
             self._write_file(path)
@@ -404,14 +436,23 @@ class PlannerIDE(tk.Tk):
 
     def _set_status(self, msg: str, error: bool = False) -> None:
         self._status_var.set(msg)
-        # Меняем цвет статусной строки
-        color = THEME["red"] if error else THEME["fg_dim"]
-        for w in self.winfo_children():
-            if isinstance(w, tk.Frame) and w.cget("bg") == THEME["bg_toolbar"]:
-                for lbl in w.winfo_children():
-                    if isinstance(lbl, tk.Label):
-                        lbl.configure(fg=color)
-                break
+        self._status_label.configure(fg=THEME["red"] if error else THEME["fg_dim"])
+
+    def destroy(self) -> None:
+        if self._poll_job is not None:
+            self.after_cancel(self._poll_job)
+        if self._process is not None:
+            self._process.kill()
+            self._process.wait()
+        super().destroy()
+
+
+def _collect_result(process: subprocess.Popen[str], source: str,
+                    results: queue.Queue[tuple[str, str]]) -> None:
+    output, error = process.communicate(source)
+    if process.returncode and not error:
+        error = f"Выполнение прервано. Код завершения: {process.returncode}."
+    results.put((output, error.strip()))
 
 
 def _lbl(parent: tk.Widget, text: str) -> tk.Label:
