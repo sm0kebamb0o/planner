@@ -352,7 +352,7 @@ class PlannerIDE(tk.Tk):
     def open_file(self) -> None:
         path = filedialog.askopenfilename(
             title="Открыть программу Плэннер",
-            filetypes=[("Planner files", "*.pl"), ("All files", "*.*")],
+            filetypes=[("Planner files", ("*.plan", "*.pl")), ("All files", "*.*")],
         )
         if path:
             self._load_file(path)
