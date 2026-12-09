@@ -34,6 +34,7 @@ THEME = {
     "output_val":  "#a6e3a1",
 }
 
+WINDOW_TITLE = "planner :: interpreter"
 RUN_KEY = "<F5>"
 RUN_KEY_LABEL = "F5"
 
@@ -71,7 +72,7 @@ _HIGHLIGHT_RULES: list[tuple[str, str]] = [
 class PlannerIDE(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("Плэннер — интерпретатор")
+        self.title(WINDOW_TITLE)
         self.geometry("1100x700")
         self.minsize(700, 400)
         self.configure(bg=THEME["bg"])
@@ -399,7 +400,7 @@ class PlannerIDE(tk.Tk):
         self.editor.delete("1.0", "end")
         self.editor.insert("1.0", content)
         self._current_file = path
-        self.title(f"Плэннер — {os.path.basename(path)}")
+        self.title(f"{WINDOW_TITLE} — {os.path.basename(path)}")
         self._set_status(f"Открыт: {path}")
         self._highlight()
 
@@ -426,7 +427,7 @@ class PlannerIDE(tk.Tk):
             messagebox.showerror("Ошибка", f"Не удалось сохранить файл:\n{e}")
             return
         self._current_file = path
-        self.title(f"Плэннер — {os.path.basename(path)}")
+        self.title(f"{WINDOW_TITLE} — {os.path.basename(path)}")
         self._set_status(f"Сохранено: {path}")
 
     def clear_output(self) -> None:

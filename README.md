@@ -57,3 +57,5 @@ python -m pytest src/test/test_pipeline.py -v
 ```bash
 python main.py
 ```
+
+![Визуализация интерфейса](src/gui/vis.png)
